@@ -206,3 +206,5 @@ jobs:
             code=$(curl -s -o /dev/null -w "%{http_code}" "$url")
             echo "$code  $url"
           done
+
+# en-kael-opdatering 2026-12-26
