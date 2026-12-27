@@ -54,6 +54,10 @@ The command exits with status 1 when an environment cannot run its Python interp
 subset, or ``--output json`` to read the result from a script; each unhealthy environment then appears in ``errors``
 with the code ``environment_unhealthy``.
 
+``pipx repair`` checks the manual pages and shell completions that ``pipx list`` shows. It reinstalls the package if
+one is missing and reports a conflict if another file occupies the destination. It skips resources you hid with
+``pipx unexpose``.
+
 Repair failed environments with the default Python:
 
 .. code-block:: console
@@ -74,17 +78,14 @@ To rebuild healthy environments too (for example after an old pipx release), use
 
 .. note::
 
-    A package installed with a pipx before 0.15.0.0 has no recorded options. To specify options, uninstall and install
-    it manually:
+    pipx needs a readable installation record to reinstall, repair, or update a package. If a newer pipx wrote the
+    record, upgrade pipx first. If the record is missing, including for installations from before 0.15.0.0, uninstall
+    the package and install it from its original source with its original options.
 
     .. code-block:: console
 
-        $ pipx uninstall <mypackage>
-        $ pipx install <mypackage>
-
-    Do the same for an environment whose record is missing because its install was killed, or unreadable because a newer
-    pipx wrote it: ``pipx reinstall``, ``pipx reinstall-all`` and ``pipx repair`` refuse it rather than guess its
-    source.
+        $ pipx uninstall mypackage
+        $ pipx install ./private-wheels/mypackage-1.0-py3-none-any.whl
 
 ********************************
  Start over from a fresh install
@@ -106,6 +107,9 @@ what it would remove without touching anything:
     $ pipx reset --dry-run
 
 Record what you have with ``pipx list --short`` before the reset, then reinstall afterward.
+
+If pipx cannot remove a package or clear a directory, it reports it and exits with code ``1``. On Windows, close
+any apps using those files and run ``pipx reset`` again.
 
 **************************************
  Specify options that take an argument
@@ -156,6 +160,11 @@ See `pip's environment variables <https://pip.pypa.io/en/stable/user_guide/#envi
  Recover shared pip after a Python upgrade
 ******************************************
 
+If pipx reports that shared pip is too old, look for a repair command in the error. Run it in your shell (PowerShell on
+Windows) to install the copy of pip bundled with the shared interpreter. pipx suggests this command only when the
+bundled version meets the minimum. For an offline upgrade, ``pipx upgrade-all`` also looks for a suitable pip wheel in
+the app's recorded ``--find-links`` directory unless you override the source on the command line.
+
 The shared environment can retain an older Python after you upgrade the interpreter running pipx. If upgrading shared
 pip reports ``No matching distribution found for pip>=26.2.2`` and rejects releases requiring Python 3.10, rebuild it
 with a compatible default interpreter:
@@ -198,11 +207,16 @@ the binary pipx uses (``pipx environment --value PIPX_UV_BINARY``):
  Log files
 **********
 
-pipx writes a verbose log for every command to ``pipx environment --value PIPX_LOG_DIR``. By default that is
+pipx normally writes a verbose log to ``pipx environment --value PIPX_LOG_DIR``. By default that is
 ``~/.local/state/pipx/log`` on Linux (``$XDG_STATE_HOME/pipx/log``), ``~/Library/Logs/pipx`` on macOS, and
 ``%LOCALAPPDATA%\pipx\pipx\Logs`` on Windows, or ``$PIPX_HOME/logs`` when ``PIPX_HOME`` is set. When that directory is
-not writable, pipx falls back to the platform user log directory. A command that fails while pip or uv runs also writes
-the backend output beside its log, as ``cmd_<timestamp>_pip_errors.log`` or ``cmd_<timestamp>_uv_errors.log``.
+not writable or a file blocks the path, pipx falls back to the platform user log directory.
+
+If pipx lacks permission to write the fallback log, ``pipx list`` and ``pipx environment`` run without a log.
+Other commands stop and name the path pipx could not write. If a file blocks the fallback directory, move it and retry.
+
+When pip or uv fails, pipx also writes the backend output beside its log, as ``cmd_<timestamp>_pip_errors.log`` or
+``cmd_<timestamp>_uv_errors.log``.
 
 On POSIX systems the log directory is readable by its owner only (``0700``) and every log file is ``0600``, because the
 logs record the full command line, including the arguments ``pipx run`` and ``pipx exec`` pass to the application. pipx
@@ -259,6 +273,101 @@ user cannot create one, pipx exits with this error and names the directory. With
 ``/opt/pipx`` and ``/usr/local``, so run the command with ``sudo``. Otherwise, or to keep the installation out of
 system directories, point ``PIPX_HOME``, ``PIPX_BIN_DIR``, and ``PIPX_MAN_DIR`` (or their ``PIPX_GLOBAL_*``
 counterparts) at directories you can write; see :doc:`configure-paths`.
+
+******************************************
+ pipx cannot trust the Python interpreter
+******************************************
+
+On macOS and Linux, pipx checks the interpreter and each directory and symbolic link on the way to it before using an
+installed environment. The error names the first path it rejects. On macOS, pipx accepts group write permission for
+the system's ``admin`` group, including on a Homebrew directory such as ``/opt/homebrew/opt``.
+
+If write permission causes the error, pipx names the group by its numeric ID, reports write permission for others,
+or reports both. For a path you own, the suggested ``chmod`` command removes the rejected permissions. For example,
+``chmod o-w /opt/homebrew/opt`` removes write permission for others and keeps the group's permissions. If the path
+must stay writable or belongs to another account, reinstall with a trusted interpreter:
+
+.. code-block:: console
+
+    $ pipx reinstall TOOL --python /path/to/trusted/python
+
+.. _pipx-on-ci:
+
+********************************************
+ ``Cannot write the shared pip path`` in CI
+********************************************
+
+Some Ubuntu images for GitHub Actions and Azure Pipelines set ``PIPX_HOME`` to ``/opt/pipx``.
+The ``pip`` backend refuses to create an environment there if another account can modify that directory or one of
+its parents. The error also affects ``pipx run``, which caches its virtual environments under ``PIPX_HOME``.
+See the `shared runner images <https://github.com/actions/runner-images>`_.
+
+On GitHub Actions, add this setup step before running pipx. It creates a private directory under ``RUNNER_TEMP``
+and sets the paths for the remaining steps in the job using `GitHub Actions workflow commands
+<https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands>`_. The new home starts empty.
+``GITHUB_PATH`` makes apps from ``pipx install`` available by name in later steps.
+
+.. code-block:: yaml
+
+    steps:
+      - name: Set pipx paths
+        run: |
+          pipx_dir=$(mktemp -d "$RUNNER_TEMP/pipx.XXXXXX")
+          {
+            printf 'PIPX_HOME=%s/home\n' "$pipx_dir"
+            printf 'PIPX_BIN_DIR=%s/bin\n' "$pipx_dir"
+            printf 'PIPX_MAN_DIR=%s/man\n' "$pipx_dir"
+          } >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$pipx_dir" >> "$GITHUB_PATH"
+      - run: pipx run pycowsay hello
+      - run: pipx install pycowsay
+      - run: pycowsay hello
+
+On Azure Pipelines, use ``AGENT_TEMPDIRECTORY`` and `Azure Pipelines logging commands
+<https://learn.microsoft.com/en-us/azure/devops/pipelines/scripts/logging-commands>`_.
+
+.. code-block:: yaml
+
+    steps:
+      - bash: |
+          set -e
+          pipx_dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/pipx.XXXXXX")
+          printf '##vso[task.setvariable variable=PIPX_HOME]%s/home\n' "$pipx_dir"
+          printf '##vso[task.setvariable variable=PIPX_BIN_DIR]%s/bin\n' "$pipx_dir"
+          printf '##vso[task.setvariable variable=PIPX_MAN_DIR]%s/man\n' "$pipx_dir"
+          printf '##vso[task.prependpath]%s/bin\n' "$pipx_dir"
+        displayName: Set pipx paths
+      - bash: pipx run pycowsay hello
+      - bash: pipx install pycowsay
+      - bash: pycowsay hello
+
+.. _pipx-in-containers:
+
+GitHub Actions job containers
+=============================
+
+GitHub Actions can mount a runner-owned directory as ``/github/home`` and set ``HOME`` to it. A Linux job that runs
+as root inside the container can then hit the permission check when pipx uses that mount for its virtual
+environments. See the `runner's container setup
+<https://github.com/actions/runner/blob/75697f7df6b1104a47f8109b276e38f700fd921f/src/Runner.Worker/ContainerOperationProvider.cs#L310-L314>`_.
+
+For a system-wide app install in a disposable container, run ``pipx install --global poetry``. This uses the
+container's global pipx directories. With the defaults, later steps find the app if ``/usr/local/bin`` is on
+``PATH``.
+
+To keep a per-user pipx home inside the container, set ``PIPX_HOME`` to a directory owned by the container user
+under a trusted path. For the root user in the Fedora job container, this keeps the original bin directory
+and leaves ``HOME`` available to other tools:
+
+.. code-block:: yaml
+
+    - run: pipx install poetry
+      env:
+        PIPX_HOME: /root/.local/share/pipx
+        PIPX_BIN_DIR: /usr/bin
+
+On other CI systems with the same error, set :doc:`the pipx paths <configure-paths>` to directories under a
+job-owned location whose parent directories also meet the permission check.
 
 *************************
  Debian and Ubuntu issues

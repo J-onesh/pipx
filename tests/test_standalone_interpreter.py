@@ -11,6 +11,7 @@ import json
 import operator
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,7 @@ import urllib.error
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -33,6 +35,7 @@ from pipx.paths import CTX
 from pipx.pipx_metadata_file import PIPX_INFO_FILENAME, PipxMetadata
 from pipx.result import OperationError, OperationResult, OutputLevel, OutputMessage, OutputStream
 from pipx.util import PipxError
+from pipx.venv import Venv
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -169,6 +172,31 @@ def test_download_standalone_python_supports_early_python_311(
     python_path: Final[str] = standalone_python.download_python_build_standalone(_TARGET_PYTHON_VERSION)
 
     assert Path(python_path).is_file()
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.parametrize(
+    ("archive_mode", "expected_mode"),
+    [pytest.param(0o777, 0o755, id="executable"), pytest.param(0o076, 0o644, id="non-executable")],
+)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_early_python_311_applies_data_filter_file_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+    published_darwin_release: tuple[Path, Callable[[bytes], MockType]],
+    archive_mode: int,
+    expected_mode: int,
+) -> None:
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    archive: Final[io.BytesIO] = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as python_tar:
+        member: Final[tarfile.TarInfo] = tarfile.TarInfo("python/bin/python3")
+        member.mode = archive_mode
+        python_tar.addfile(member, io.BytesIO())
+    published_darwin_release[1](archive.getvalue())
+
+    interpreter: Final[Path] = Path(standalone_python.download_python_build_standalone("3.99"))
+
+    assert stat.S_IMODE(interpreter.stat().st_mode) == expected_mode
 
 
 @pytest.mark.parametrize(
@@ -635,6 +663,16 @@ def test_get_latest_python_releases_fails_on_http_error(
     assert sleep.call_count == sleeps
 
 
+@pytest.mark.usefixtures("pipx_temp_env", "published_darwin_release")
+def test_fetch_python_reports_release_lookup_failure(
+    mocker: MockerFixture, http_error: Callable[[int], urllib.error.HTTPError], capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch.object(standalone_python, "urlopen", side_effect=http_error(403), autospec=True)
+
+    assert run_pipx_cli(["reinstall-all", "--python", "3.14", "--fetch-python=always"]) == 1
+    assert "Unable to fetch python-build-standalone release data" in capsys.readouterr().err
+
+
 def test_get_latest_python_releases_sets_request_timeout(mocker: MockerFixture) -> None:
     urlopen: Final[MockType] = mocker.patch.object(
         standalone_python,
@@ -707,6 +745,39 @@ def test_list_used_standalone_interpreters(capsys: pytest.CaptureFixture[str]) -
     assert (_TARGET_PYTHON_VERSION in out, "pycowsay" in out) == (True, True)
 
 
+@pytest.mark.usefixtures("reverse_cache_order")
+def test_list_standalone_interpreters_by_name(capsys: pytest.CaptureFixture[str]) -> None:
+    assert not run_pipx_cli(["interpreter", "list"])
+
+    assert capsys.readouterr().out.splitlines()[1:] == ["Python 3.10", "    Unused", "Python 3.9", "    Unused"]
+
+
+@pytest.fixture
+def reverse_cache_order(
+    pipx_temp_env: None,  # ruff:ignore[unused-function-argument]  # create the builds in the temporary cache
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final[Path] = CTX.standalone_python_cachedir
+    (cache / "3.9").mkdir(parents=True)
+    (cache / "3.10").mkdir()
+    iterdir = Path.iterdir
+
+    def list_entries(path: Path) -> Iterator[Path]:
+        return iter(sorted(iterdir(path), reverse=True)) if path == cache else iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", list_entries)
+
+
+@pytest.mark.usefixtures("reverse_cache_order")
+def test_list_standalone_interpreters_by_name_json(capsys: pytest.CaptureFixture[str]) -> None:
+    assert not run_pipx_cli(["interpreter", "list", "--output", "json"])
+
+    assert [build["version"] for build in json.loads(capsys.readouterr().out)["data"]["interpreters"]] == [
+        "3.10",
+        "3.9",
+    ]
+
+
 @pytest.fixture
 def pycowsay_on_fetched_python(
     pipx_temp_env: None,  # ruff:ignore[unused-function-argument]  # the temp env must be active while installing
@@ -744,6 +815,16 @@ def test_prune_keeps_used_standalone_interpreter(capsys: pytest.CaptureFixture[s
 
 
 @pytest.mark.usefixtures("pycowsay_on_fetched_python")
+def test_prune_keeps_an_interpreter_needed_by_a_pending_reinstall() -> None:
+    CTX.trash.mkdir(exist_ok=True)
+    (CTX.venvs / "pycowsay").rename(CTX.trash / "pycowsay-d9fca04d-pipx-recovery")
+
+    assert not run_pipx_cli(["interpreter", "prune"])
+
+    assert (CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION).is_dir()
+
+
+@pytest.mark.usefixtures("pycowsay_on_fetched_python")
 def test_prune_removes_unused_standalone_interpreter(capsys: pytest.CaptureFixture[str]) -> None:
     assert not run_pipx_cli(["uninstall", "pycowsay"])
     capsys.readouterr()
@@ -760,6 +841,65 @@ def test_list_after_prune_shows_no_standalone_interpreter(capsys: pytest.Capture
 
     out: Final[str] = capsys.readouterr().out
     assert ("Standalone interpreters" in out, len(out.splitlines())) == (True, 1)
+
+
+@pytest.mark.parametrize(
+    ("removable_builds", "status"),
+    [pytest.param([], "error", id="total-failure"), pytest.param(["3.13"], "partial", id="partial-failure")],
+)
+def test_prune_reports_failed_removals(
+    capsys: pytest.CaptureFixture[str], blocked_build: Path, removable_builds: list[str], status: str
+) -> None:
+    for name in removable_builds:
+        (blocked_build.parent / name).mkdir()
+
+    assert run_pipx_cli(["interpreter", "prune", "--output", "json"]) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "command": ["interpreter", "prune"],
+        "data": {"interpreters": [], "removed": removable_builds, "upgraded": []},
+        "errors": [
+            {
+                "code": "interpreter_prune_failed",
+                "message": f"Failed to remove standalone interpreter {blocked_build}.",
+                "environment": None,
+                "package": None,
+            },
+        ],
+        "exit_code": 1,
+        "pipx_result_version": "1",
+        "status": status,
+    }
+    assert [entry for entry in blocked_build.parent.iterdir() if entry.is_dir()] == [blocked_build]
+
+
+def test_prune_reports_failure_in_text(capsys: pytest.CaptureFixture[str], blocked_build: Path) -> None:
+    assert run_pipx_cli(["interpreter", "prune"]) == 1
+
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err.splitlines()[-1:]) == (
+        "",
+        [f"Failed to remove standalone interpreter {blocked_build}."],
+    )
+
+
+@pytest.fixture
+def blocked_build(block_directory: Callable[[Path], Path]) -> Path:
+    return block_directory(CTX.standalone_python_cachedir / "3.12")
+
+
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_prune_counts_build_moved_to_trash(capsys: pytest.CaptureFixture[str], mocker: MockerFixture) -> None:
+    build = CTX.standalone_python_cachedir / "3.12"
+    build.mkdir(parents=True)
+    mocker.patch.object(shutil, "rmtree", autospec=True)
+
+    assert not run_pipx_cli(["interpreter", "prune", "--output", "json"])
+
+    result = json.loads(capsys.readouterr().out)
+    assert (result["status"], result["errors"], result["data"]["removed"]) == ("success", [], [build.name])
+    assert not build.exists()
+    assert len(list(CTX.trash.glob(f"*.{build.name}"))) == 1
 
 
 @pytest.fixture
@@ -1065,18 +1205,29 @@ def three_standalone_envs(pipx_temp_env: None) -> None:  # ruff:ignore[unused-fu
 
 
 @pytest.mark.parametrize(
-    "download_error",
+    ("make_download_error", "reported"),
     [
-        pytest.param(PipxError("download blocked"), id="download-error"),
-        pytest.param(PermissionError("download blocked"), id="filesystem-error"),
+        pytest.param(partial(PipxError, "download blocked"), "download blocked", id="download-error"),
+        pytest.param(partial(PermissionError, "download blocked"), "download blocked", id="filesystem-error"),
+        pytest.param(
+            # built inside the test, so the message wraps to the width the test sets
+            partial(PipxError, "download blocked by a proxy that answers every request", backend_output="pip said no"),
+            "download blocked by a proxy that answers every request\npip said no",
+            id="unwrapped-with-installer-output",
+        ),
     ],
 )
 @pytest.mark.usefixtures("three_standalone_envs")
 def test_upgrade_standalone_interpreter_propagates_returned_errors_and_continues_other_interpreters(
     mocker: MockerFixture,
     capsys: pytest.CaptureFixture[str],
-    download_error: PipxError | OSError,
+    monkeypatch: pytest.MonkeyPatch,
+    make_download_error: Callable[[], PipxError | OSError],
+    reported: str,
 ) -> None:
+    monkeypatch.setenv("COLUMNS", "40")
+    download_error: Final[PipxError | OSError] = make_download_error()
+
     def read_version(command: list[str], **_kwargs: int) -> subprocess.CompletedProcess[str]:
         python_version = Path(command[0]).relative_to(CTX.standalone_python_cachedir).parts[0]
         return subprocess.CompletedProcess(command, 0, stdout=f"Python {python_version}.0\n")
@@ -1122,7 +1273,7 @@ def test_upgrade_standalone_interpreter_propagates_returned_errors_and_continues
         [{"environment": "demo-3.13", "old_version": "3.13.0", "new_version": "3.13.1"}],
         [
             ("environment_reinstall_failed", "demo-3.12", "reinstall refused"),
-            ("interpreter_upgrade_failed", None, "Could not upgrade Python 3.11.1. download blocked"),
+            ("interpreter_upgrade_failed", None, f"Could not upgrade Python 3.11.1. {reported}"),
         ],
     )
 
@@ -1261,3 +1412,215 @@ def test_upgrade_standalone_interpreter_reports_recorded_version_after_a_later_b
     assert json.loads(capsys.readouterr().out)["data"]["upgraded"] == [
         {"environment": "pycowsay", "old_version": recorded, "new_version": latest}
     ]
+
+
+@pytest.mark.usefixtures("pycowsay_on_fetched_python")
+def test_interpreter_list_and_prune_match_unnormalized_standalone_interpreter_path(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    build_dir: Final[Path] = CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION
+    _set_venv_source_interpreter(
+        "pycowsay",
+        (CTX.home / "other" / ".." / "py" / _TARGET_PYTHON_VERSION).joinpath(*_STANDALONE_EXECUTABLE),
+    )
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "prune"])
+    capsys.readouterr()
+
+    assert ("pycowsay" in listed, build_dir.is_dir()) == (True, True)
+
+
+def _set_venv_source_interpreter(venv_name: str, source_interpreter: Path) -> None:
+    metadata_file: Final[Path] = CTX.venvs / venv_name / PIPX_INFO_FILENAME
+    payload = json.loads(metadata_file.read_text(encoding="utf-8"))
+    payload["source_interpreter"] = str(source_interpreter)
+    metadata_file.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.usefixtures("pycowsay_on_fetched_python", "mocked_github_api")
+def test_interpreter_upgrade_matches_unnormalized_standalone_interpreter_path(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_process: FakeProcess,
+    standalone_python_index: Callable[[str], dict[str, float | list[tuple[str, str]]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    old_version: Final[str] = f"{_TARGET_PYTHON_VERSION}.{sys.version_info.micro}"
+    new_version: Final[str] = f"{_TARGET_PYTHON_VERSION}.{sys.version_info.micro + 1}"
+    _set_venv_source_interpreter(
+        "pycowsay",
+        (CTX.home / "other" / ".." / "py" / _TARGET_PYTHON_VERSION).joinpath(*_STANDALONE_EXECUTABLE),
+    )
+    newer_index: Final[dict[str, float | list[tuple[str, str]]]] = standalone_python_index(new_version)
+    monkeypatch.setattr(standalone_python, "get_or_update_index", lambda **_: newer_index)
+    executable: Final[Path] = (CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION).joinpath(
+        *_STANDALONE_EXECUTABLE
+    )
+    fake_process.allow_unregistered(True)
+    fake_process.register([str(executable), "--version"], stdout=f"Python {new_version}\n")
+
+    assert not run_pipx_cli(["interpreter", "upgrade", "--output", "json"])
+
+    assert json.loads(capsys.readouterr().out)["data"]["upgraded"] == [
+        {"environment": "pycowsay", "old_version": old_version, "new_version": new_version}
+    ]
+
+
+@pytest.mark.parametrize(
+    "make_interpreter",
+    [
+        pytest.param(
+            lambda: (CTX.home / "pyenv" / _TARGET_PYTHON_VERSION).joinpath(*_STANDALONE_EXECUTABLE),
+            id="sibling-prefix",
+        ),
+        pytest.param(lambda: CTX.standalone_python_cachedir, id="cache-root"),
+        pytest.param(
+            lambda: (Path("py") / _TARGET_PYTHON_VERSION).joinpath(*_STANDALONE_EXECUTABLE),
+            id="relative-path",
+        ),
+        pytest.param(
+            lambda: CTX.standalone_python_cachedir / f"{_TARGET_PYTHON_VERSION}\x00" / "python",
+            id="nul-byte-path",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("mocked_github_api")
+def test_interpreter_commands_ignore_non_standalone_or_invalid_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_process: FakeProcess,
+    standalone_python_index: Callable[[str], dict[str, float | list[tuple[str, str]]]],
+    capsys: pytest.CaptureFixture[str],
+    make_interpreter: Callable[[], Path],
+) -> None:
+    new_version: Final[str] = f"{_TARGET_PYTHON_VERSION}.{sys.version_info.micro + 1}"
+    executable: Final[Path] = _write_standalone_venv("pycowsay", make_interpreter())
+    newer_index: Final[dict[str, float | list[tuple[str, str]]]] = standalone_python_index(new_version)
+    monkeypatch.setattr(standalone_python, "get_or_update_index", lambda **_: newer_index)
+    fake_process.allow_unregistered(True)
+    fake_process.register([str(executable), "--version"], stdout=f"Python {new_version}\n")
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "upgrade", "--output", "json"])
+    upgraded: Final[list[dict[str, str]]] = json.loads(capsys.readouterr().out)["data"]["upgraded"]
+
+    assert ("pycowsay" in listed, upgraded) == (False, [])
+
+
+def _write_standalone_venv(venv_name: str, source_interpreter: Path) -> Path:
+    executable: Final[Path] = (CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION).joinpath(
+        *_STANDALONE_EXECUTABLE
+    )
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.touch()
+    venv: Final[Venv] = Venv(CTX.venvs / venv_name)
+    venv.python_path.parent.mkdir(parents=True, exist_ok=True)
+    venv.python_path.touch()
+    metadata: Final[PipxMetadata] = PipxMetadata(venv.root, read=False)
+    metadata.main_package = replace(
+        metadata.main_package, package=venv_name, package_or_url=venv_name, package_version="0.0.0.2"
+    )
+    metadata.python_version = f"Python {_TARGET_PYTHON_VERSION}.{sys.version_info.micro}"
+    metadata.source_interpreter = source_interpreter
+    metadata.write()
+    return executable
+
+
+@SKIP_IF_WINDOWS
+def test_interpreter_commands_match_standalone_under_symlinked_home(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    fake_process: FakeProcess,
+    standalone_python_index: Callable[[str], dict[str, float | list[tuple[str, str]]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (real_home := tmp_path / "real-home").mkdir()
+    CTX.home.parent.mkdir(parents=True, exist_ok=True)
+    CTX.home.symlink_to(real_home, target_is_directory=True)
+    executable: Final[Path] = (CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION).joinpath(
+        *_STANDALONE_EXECUTABLE
+    )
+    _write_standalone_venv("pycowsay", executable.resolve())
+
+    new_version: Final[str] = f"{_TARGET_PYTHON_VERSION}.{sys.version_info.micro + 1}"
+    newer_index: Final[dict[str, float | list[tuple[str, str]]]] = standalone_python_index(new_version)
+    mocker.patch.object(standalone_python, "get_or_update_index", return_value=newer_index, autospec=True)
+    mocker.patch(
+        "pipx.commands.interpreter.reinstall",
+        return_value=OperationResult(command=("reinstall",), data=ReinstallData(environments=()), succeeded=True),
+        autospec=True,
+    )
+    fake_process.allow_unregistered(True)
+    fake_process.register([str(executable), "--version"], stdout=f"Python {new_version}\n")
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "upgrade", "--output", "json"])
+    upgraded: Final[list[dict[str, str]]] = json.loads(capsys.readouterr().out)["data"]["upgraded"]
+    assert not run_pipx_cli(["interpreter", "prune"])
+    capsys.readouterr()
+
+    assert ("pycowsay" in listed, upgraded, (CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION).is_dir()) == (
+        True,
+        [
+            {
+                "environment": "pycowsay",
+                "old_version": f"{_TARGET_PYTHON_VERSION}.{sys.version_info.micro}",
+                "new_version": new_version,
+            }
+        ],
+        True,
+    )
+
+
+def test_interpreter_prune_keeps_build_recorded_as_its_directory(capsys: pytest.CaptureFixture[str]) -> None:
+    build_dir: Final[Path] = CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION
+    _write_standalone_venv("pycowsay", build_dir)
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "prune"])
+    capsys.readouterr()
+
+    assert ("pycowsay" in listed, build_dir.is_dir()) == (True, True)
+
+
+@SKIP_IF_WINDOWS
+def test_interpreter_prune_keeps_build_linked_out_of_cache(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    build_dir: Final[Path] = CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION
+    (outside := tmp_path / "outside").mkdir()
+    build_dir.parent.mkdir(parents=True)
+    build_dir.symlink_to(outside, target_is_directory=True)
+    _write_standalone_venv("pycowsay", build_dir.joinpath(*_STANDALONE_EXECUTABLE))
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "prune"])
+    capsys.readouterr()
+
+    assert ("pycowsay" in listed, build_dir.is_dir()) == (True, True)
+
+
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+def test_interpreter_prune_keeps_build_of_unresolvable_interpreter(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str], *, error_type: type[Exception]
+) -> None:
+    build_dir: Final[Path] = CTX.standalone_python_cachedir / _TARGET_PYTHON_VERSION
+    failing_path: Final[Path] = build_dir.joinpath(*_STANDALONE_EXECUTABLE)
+    _write_standalone_venv("pycowsay", failing_path)
+    original_resolve = Path.resolve
+
+    def fail_for_target(path: Path, strict: bool = False) -> Path:
+        if path == failing_path:
+            raise error_type
+        return original_resolve(path, strict=strict)
+
+    mocker.patch.object(Path, "resolve", autospec=True, side_effect=fail_for_target)
+
+    assert not run_pipx_cli(["interpreter", "list"])
+    listed: Final[str] = capsys.readouterr().out
+    assert not run_pipx_cli(["interpreter", "prune"])
+    capsys.readouterr()
+
+    assert ("pycowsay" in listed, build_dir.is_dir()) == (True, True)

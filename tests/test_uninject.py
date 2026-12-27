@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
+import os
+import select
 import shutil
+import struct
 import subprocess
+import sys
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -12,15 +17,20 @@ from package_info import PKG
 from pipx.commands import common
 from pipx.constants import WINDOWS
 from pipx.paths import CTX
+from pipx.pipx_metadata_file import PipxMetadata
 from pipx.redact import redact_url_credentials
 from pipx.venv import Venv
-from pipx.wrap import pipx_wrap
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from pytest_mock import MockerFixture
+
+_BACKENDS: Final[list[pytest.ParameterSet]] = [
+    pytest.param("pip", id="pip"),
+    pytest.param("uv", id="uv", marks=pytest.mark.skipif(shutil.which("uv") is None, reason="uv binary not on PATH")),
+]
 
 
 @pytest.mark.usefixtures("installed_pycowsay")
@@ -120,13 +130,10 @@ def test_uninject_json_reports_missing_metadata(capsys: pytest.CaptureFixture[st
                 {
                     "code": "package_uninject_failed",
                     "environment": "pycowsay",
-                    "message": pipx_wrap(
-                        """
-                        Can't uninject from Virtual Environment 'pycowsay'.
-                        'pycowsay' has no internal pipx metadata.
-                        pipx versions before 0.15.0.0 did not record it.
-                        Uninstall and install 'pycowsay' manually to fix it.
-                        """
+                    "message": (
+                        "Can't uninject from Virtual Environment 'pycowsay'. 'pycowsay' has no internal pipx metadata. "
+                        "pipx versions before 0.15.0.0 did not record it. "
+                        "Uninstall and install 'pycowsay' manually to fix it."
                     ),
                     "package": None,
                 }
@@ -136,6 +143,36 @@ def test_uninject_json_reports_missing_metadata(capsys: pytest.CaptureFixture[st
             "status": "error",
         },
         "",
+    )
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.usefixtures("installed_pycowsay")
+def test_uninject_wraps_an_error_to_the_terminal_stderr_writes_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl  # ruff:ignore[import-outside-top-level]  # only available on POSIX
+    import pty  # ruff:ignore[import-outside-top-level]  # only available on POSIX
+    import termios  # ruff:ignore[import-outside-top-level]  # only available on POSIX
+
+    mock_legacy_venv("pycowsay")
+    controller, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+    with os.fdopen(terminal, "w", encoding="utf-8") as stderr, os.fdopen(controller, "rb", buffering=0) as screen:
+        monkeypatch.setattr(sys, "stderr", stderr)
+        monkeypatch.setattr(sys, "stdout", io.StringIO())
+        monkeypatch.setattr(sys, "__stdout__", io.StringIO())
+        monkeypatch.delenv("COLUMNS", raising=False)
+
+        assert run_pipx_cli(["uninject", "pycowsay", "black"])
+
+        stderr.flush()
+        drawn = b""
+        while select.select([screen], [], [], 0)[0]:
+            drawn += screen.read(4096)
+
+    assert drawn.decode().replace("\r\n", "\n") == (
+        "Can't uninject from Virtual Environment 'pycowsay'. 'pycowsay' has no internal pipx metadata. "
+        "pipx versions before\n"
+        "0.15.0.0 did not record it. Uninstall and install 'pycowsay' manually to fix it.\n"
     )
 
 
@@ -152,12 +189,9 @@ def test_uninject_json_reports_main_package(capsys: pytest.CaptureFixture[str]) 
                 {
                     "code": "package_uninject_failed",
                     "environment": "pycowsay",
-                    "message": pipx_wrap(
-                        """
-                        pycowsay is the main package of pycowsay
-                        venv. Use `pipx uninstall pycowsay` to uninstall instead of uninject.
-                        """,
-                        subsequent_indent=" " * 4,
+                    "message": (
+                        "pycowsay is the main package of pycowsay venv. "
+                        "Use `pipx uninstall pycowsay` to uninstall instead of uninject."
                     ),
                     "package": "pycowsay",
                 }
@@ -386,15 +420,7 @@ def test_uninject_editable_removes_its_dependencies(tmp_path: Path) -> None:
     assert not list((CTX.venvs / "pycowsay").rglob("six-*.dist-info"))
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        pytest.param("pip", id="pip"),
-        pytest.param(
-            "uv", id="uv", marks=pytest.mark.skipif(shutil.which("uv") is None, reason="uv binary not on PATH")
-        ),
-    ],
-)
+@pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.usefixtures("pipx_temp_env")
 def test_uninject_removes_all_orphaned_dependencies(backend: str) -> None:
     assert not run_pipx_cli(["install", "pycowsay", "--backend", backend])
@@ -407,15 +433,7 @@ def test_uninject_removes_all_orphaned_dependencies(backend: str) -> None:
     assert {path.name for path in venv_dir.rglob("*.dist-info")} == installed_before
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        pytest.param("pip", id="pip"),
-        pytest.param(
-            "uv", id="uv", marks=pytest.mark.skipif(shutil.which("uv") is None, reason="uv binary not on PATH")
-        ),
-    ],
-)
+@pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize(
     ("injected", "installed_by_hand", "left_over"),
     [
@@ -472,7 +490,7 @@ def test_uninject_reports_failed_dependency_uninstall(capsys: pytest.CaptureFixt
 
 
 @pytest.mark.usefixtures("pipx_temp_env")
-def test_uninject_removes_copied_app_named_before_last_dot(
+def test_uninject_preserves_unrecorded_legacy_copy(
     mocker: MockerFixture, empty_project_wheel: Path, dotted_app_wheel: Path
 ) -> None:
     mocker.patch.object(common, "can_symlink", autospec=True, return_value=False)
@@ -483,7 +501,7 @@ def test_uninject_removes_copied_app_named_before_last_dot(
 
     assert not run_pipx_cli(["uninject", "empty-project@1", "foo-bar-x@1"])
 
-    assert not legacy.exists()
+    assert legacy.is_file()
 
 
 @pytest.mark.usefixtures("installed_pycowsay")
@@ -536,12 +554,9 @@ def test_uninject_main_package_any_spelling(capsys: pytest.CaptureFixture[str], 
     assert run_pipx_cli(["uninject", "--output", "json", "mixed-case", spelling])
 
     assert [error["message"] for error in json.loads(capsys.readouterr().out)["errors"]] == [
-        pipx_wrap(
-            """
-            mixed-case is the main package of mixed-case
-            venv. Use `pipx uninstall mixed-case` to uninstall instead of uninject.
-            """,
-            subsequent_indent=" " * 4,
+        (
+            "mixed-case is the main package of mixed-case venv. "
+            "Use `pipx uninstall mixed-case` to uninstall instead of uninject."
         )
     ]
 
@@ -584,3 +599,133 @@ def test_uninject_preserves_main_dependency_with_extra_marker(tmp_path: Path) ->
     assert not subprocess.run(
         [Venv(CTX.venvs / "main-app").python_path, "-c", "import shared_pkg"], check=False
     ).returncode
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize(
+    ("requires", "extras", "kept"),
+    [
+        pytest.param(("helper",), "", True, id="direct"),
+        pytest.param(("middle[fast]",), "", True, id="transitive-extra"),
+        pytest.param(("cycle",), "", False, id="unrelated-cycle"),
+        pytest.param(('helper; extra == "fast"',), "[fast]", True, id="requested-extra"),
+        pytest.param(('helper; extra == "fast"',), "", False, id="unrequested-extra"),
+        pytest.param((), "", False, id="independent"),
+    ],
+)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninject_main_dependency(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    backend: str,
+    requires: tuple[str, ...],
+    extras: str,
+    *,
+    kept: bool,
+) -> None:
+    write_wheel(tmp_path, "helper", "1.0")
+    write_wheel(tmp_path, "middle", "1.0", requires=('helper; extra == "fast"',), provides_extra=("fast",))
+    write_wheel(tmp_path, "cycle", "1.0", requires=("main-app",))
+    main: Final[Path] = write_wheel(tmp_path, "main_app", "1.0", requires=requires, provides_extra=("fast",))
+    pip_args: Final[str] = f"--pip-args=--find-links={tmp_path}"
+    assert not run_pipx_cli(["install", "--backend", backend, f"{main}{extras}", pip_args])
+    assert not run_pipx_cli([
+        "inject",
+        "main-app",
+        "helper==1.0",
+        "--force",
+        "--include-apps",
+        "--skip-maintenance",
+        pip_args,
+    ])
+    link: Final[Path] = CTX.bin_dir / app_name("helper")
+    assert file_or_symlink(link)
+    capsys.readouterr()
+
+    assert not run_pipx_cli(["uninject", "main-app", "helper"])
+
+    assert ("kept it installed because main-app requires it" in capsys.readouterr().out) is kept
+    assert not PipxMetadata(CTX.venvs / "main-app").injected_packages
+    assert not file_or_symlink(link)
+    assert any((CTX.venvs / "main-app").rglob("helper-1.0.dist-info")) is kept
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninject_keeps_dependency_until_last_plugin_is_removed(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, backend: str
+) -> None:
+    plugin: Final[Path] = write_wheel(tmp_path, "plugin", "1.0", requires=("six",))
+    assert not run_pipx_cli(["install", "--backend", backend, str(write_wheel(tmp_path, "main_app", "1.0"))])
+    assert not run_pipx_cli(["inject", "main-app", "six", str(plugin)])
+    capsys.readouterr()
+
+    assert not run_pipx_cli(["uninject", "main-app", "six", "--leave-deps"])
+
+    assert "kept it installed because plugin requires it" in capsys.readouterr().out
+    venv: Final[Venv] = Venv(CTX.venvs / "main-app")
+    assert not subprocess.run([venv.python_path, "-c", "import six"], check=False).returncode
+
+    assert not run_pipx_cli(["uninject", "main-app", "plugin"])
+
+    assert not list(venv.root.rglob("six-*.dist-info"))
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize(
+    ("requires", "helper_requires", "speedup_requires", "flags", "kept"),
+    [
+        pytest.param(("helper",), "speedup", (), [], False, id="extra-only"),
+        pytest.param(("helper[fast]",), "speedup", (), [], True, id="shared-extra"),
+        pytest.param(("helper",), "speedup", (), ["--leave-deps"], True, id="leave-deps"),
+        pytest.param(("helper", 'helper[fast]; extra == "tools"'), "speedup", (), [], False, id="inactive"),
+        pytest.param(("helper",), "speedup", ("helper[fast]",), [], False, id="cycle"),
+        pytest.param(("helper",), "middle[fast]", (), [], False, id="transitive"),
+    ],
+)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninject_extra_of_required_package(
+    tmp_path: Path,
+    backend: str,
+    requires: tuple[str, ...],
+    helper_requires: str,
+    speedup_requires: tuple[str, ...],
+    *,
+    flags: list[str],
+    kept: bool,
+) -> None:
+    write_wheel(tmp_path, "speedup", "1.0", requires=speedup_requires)
+    write_wheel(tmp_path, "middle", "1.0", requires=('speedup; extra == "fast"',), provides_extra=("fast",))
+    write_wheel(
+        tmp_path, "helper", "1.0", requires=("middle", f'{helper_requires}; extra == "fast"'), provides_extra=("fast",)
+    )
+    main: Final[Path] = write_wheel(tmp_path, "main_app", "1.0", requires=requires, provides_extra=("tools",))
+    pip_args: Final[str] = f"--pip-args=--find-links={tmp_path}"
+    assert not run_pipx_cli(["install", "--backend", backend, str(main), pip_args])
+    assert not run_pipx_cli(["inject", "main-app", "helper[fast]", "--force", pip_args])
+    venv: Final[Path] = CTX.venvs / "main-app"
+    assert any(venv.rglob("speedup-1.0.dist-info"))
+
+    assert not run_pipx_cli(["uninject", "main-app", "helper", *flags])
+
+    assert any(venv.rglob("helper-1.0.dist-info"))
+    assert any(venv.rglob("middle-1.0.dist-info"))
+    assert any(venv.rglob("speedup-1.0.dist-info")) is kept
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninject_extra_preserves_unmanaged_dependency(tmp_path: Path, backend: str) -> None:
+    write_wheel(tmp_path, "speedup", "1.0")
+    write_wheel(tmp_path, "helper", "1.0", requires=('speedup; extra == "fast"',), provides_extra=("fast",))
+    main: Final[Path] = write_wheel(tmp_path, "main_app", "1.0", requires=("helper",))
+    pip_args: Final[str] = f"--pip-args=--find-links={tmp_path}"
+    assert not run_pipx_cli(["install", "--backend", backend, str(main), pip_args])
+    assert not run_pipx_cli(["inject", "main-app", "helper[fast]", "--force", pip_args])
+    manual: Final[Path] = write_wheel(tmp_path, "manual", "1.0", requires=("speedup",))
+    assert not run_pipx_cli(["runpip", "main-app", "install", str(manual)])
+
+    assert not run_pipx_cli(["uninject", "main-app", "helper"])
+
+    assert not PipxMetadata(CTX.venvs / "main-app").injected_packages
+    assert any((CTX.venvs / "main-app").rglob("speedup-1.0.dist-info"))

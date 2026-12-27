@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -16,13 +17,17 @@ from harness import (
     mock_legacy_venv,
     remove_venv_interpreter,
     run_pipx_cli,
+    write_wheel,
 )
 from package_info import PKG
 from pipx import paths, venv_inspect
 from pipx.paths import CTX
 from pipx.util import get_venv_paths
+from pipx.venv import VenvContainer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from pytest_mock import MockerFixture, MockType, SpyType
 
 _METADATA_VERSIONS: Final[list[pytest.ParameterSet]] = [
@@ -43,6 +48,37 @@ _POSIX_METADATA_VERSIONS: Final[list[pytest.ParameterSet]] = [
 def test_uninstall() -> None:
     assert not run_pipx_cli(["install", "pycowsay"])
     assert not run_pipx_cli(["uninstall", "pycowsay"])
+
+
+@pytest.mark.parametrize(
+    "scope", [pytest.param([], id="user"), pytest.param(["--global"], id="global", marks=SKIP_IF_WINDOWS)]
+)
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninstall_warns_about_shared_page(
+    local_manpage_wheel: Path, capsys: pytest.CaptureFixture[str], scope: list[str]
+) -> None:
+    assert not run_pipx_cli(["install", *scope, str(local_manpage_wheel)])
+    assert not run_pipx_cli(["install", *scope, str(local_manpage_wheel), "--suffix=2"])
+    capsys.readouterr()
+
+    assert not run_pipx_cli(["uninstall", *scope, "local-manpage"])
+
+    command = " ".join(["pipx", "repair", *scope, "local-manpage2"])
+    assert capsys.readouterr().err == (
+        f"local-manpage2 also provides local-manpage.1. To restore access, run `{command}`.\n"
+    )
+
+
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninstall_skips_unexposed_files(local_completion_wheel: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert not run_pipx_cli(["install", str(local_completion_wheel)])
+    assert not run_pipx_cli(["install", str(local_completion_wheel), "--suffix=2"])
+    assert not run_pipx_cli(["unexpose", "local-completion2"])
+    capsys.readouterr()
+
+    assert not run_pipx_cli(["uninstall", "local-completion"])
+
+    assert (capsys.readouterr().err, list(CTX.completion_dir.rglob("*local-completion*"))) == ("", [])
 
 
 @pytest.mark.usefixtures("pipx_temp_env")
@@ -145,6 +181,93 @@ def test_uninstall_json_reports_missing(
     )
 
 
+def test_uninstall_json_reports_failed_removal(
+    capsys: pytest.CaptureFixture[str],
+    installed_pycowsay: Path,
+    block_directory: Callable[[Path], Path],
+) -> None:
+    blocked: Final[Path] = block_directory(installed_pycowsay)
+
+    assert run_pipx_cli(["uninstall", "pycowsay", "--output", "json"]) == 1
+
+    captured = capsys.readouterr()
+    assert (json.loads(captured.out), captured.err) == (
+        {
+            "command": ["uninstall"],
+            "data": {"packages": []},
+            "errors": [
+                {
+                    "code": "environment_uninstall_failed",
+                    "environment": "pycowsay",
+                    "message": f"Failed to remove environment {blocked}.",
+                    "package": None,
+                }
+            ],
+            "exit_code": 1,
+            "pipx_result_version": "1",
+            "status": "error",
+        },
+        "",
+    )
+    assert blocked.is_dir()
+
+
+def test_uninstall_reports_failed_removal_in_text(
+    capsys: pytest.CaptureFixture[str],
+    installed_pycowsay: Path,
+    block_directory: Callable[[Path], Path],
+) -> None:
+    blocked: Final[Path] = block_directory(installed_pycowsay)
+
+    assert run_pipx_cli(["uninstall", "pycowsay"]) == 1
+
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err.splitlines()[-1:]) == ("", [f"Failed to remove environment {blocked}."])
+    assert blocked.is_dir()
+
+
+def test_uninstall_all_reports_failed_removal_and_continues(
+    capsys: pytest.CaptureFixture[str],
+    installed_pycowsay: Path,
+    block_directory: Callable[[Path], Path],
+    tmp_path: Path,
+    mocker: MockerFixture,
+) -> None:
+    assert not run_pipx_cli(["install", str(write_wheel(tmp_path / "wheels", "other", "1"))])
+    blocked: Final[Path] = block_directory(installed_pycowsay)
+    other: Final[Path] = CTX.venvs / "other"
+    mocker.patch.object(VenvContainer, "iter_venv_dirs", autospec=True, return_value=iter((blocked, other)))
+    capsys.readouterr()
+
+    assert run_pipx_cli(["uninstall-all", "--output", "json"]) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "command": ["uninstall-all"],
+        "data": {
+            "packages": [
+                {
+                    "environment": "other",
+                    "location": str(other),
+                    "package": "other",
+                    "version": "1",
+                }
+            ]
+        },
+        "errors": [
+            {
+                "code": "environment_uninstall_failed",
+                "environment": "pycowsay",
+                "message": f"Failed to remove environment {blocked}.",
+                "package": None,
+            }
+        ],
+        "exit_code": 1,
+        "pipx_result_version": "1",
+        "status": "partial",
+    }
+    assert (blocked.is_dir(), other.exists()) == (True, False)
+
+
 @pytest.mark.usefixtures("pipx_temp_env")
 def test_uninstall_ignores_disappearing_resources(
     capsys: pytest.CaptureFixture[str],
@@ -164,6 +287,44 @@ def test_uninstall_ignores_disappearing_resources(
         (CTX.venvs / "pycowsay").exists(),
         safe_unlink.call_count > 0,
     ) == (0, False, True)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(False, id="target-below-a-file"),
+        pytest.param(True, id="target-below-unsearchable-dir"),
+    ]
+)
+def unreachable_parent(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Path]:
+    parent: Final[Path] = tmp_path / "parent"
+    if request.param:
+        parent.mkdir(mode=0o000)
+    else:
+        parent.touch()
+    try:
+        if request.param and os.access(parent, os.X_OK):
+            pytest.skip("the test user can search the directory despite its mode")
+        yield parent
+    finally:
+        if request.param:
+            parent.chmod(0o700)
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_uninstall_skips_a_link_it_cannot_resolve(unreachable_parent: Path) -> None:
+    assert not run_pipx_cli(["install", "pycowsay"])
+    app: Final[Path] = CTX.bin_dir / app_name("pycowsay")
+    assert app.is_symlink()
+    foreign_link: Final[Path] = CTX.bin_dir / "foreign-helper"
+    foreign_link.symlink_to(unreachable_parent / "sub" / "helper")
+
+    assert (
+        run_pipx_cli(["uninstall", "pycowsay"]),
+        (CTX.venvs / "pycowsay").exists(),
+        file_or_symlink(app),
+        foreign_link.is_symlink(),
+    ) == (0, False, False, True)
 
 
 @SKIP_IF_WINDOWS
@@ -236,6 +397,51 @@ def test_uninstall_removes_link_to_uv_symlinked_resource(exposure_dir: str, rela
     assert not run_pipx_cli(["uninstall", "foo-bar-x"])
 
     assert not file_or_symlink(path)
+
+
+@pytest.mark.parametrize(
+    ("exposure_dir", "relative"),
+    [
+        pytest.param("man_dir", "man1/tool.1", id="man-page"),
+        pytest.param("completion_dir", "bash-completion/completions/tool", id="completion"),
+    ],
+)
+@pytest.mark.usefixtures("uv_symlinked_install")
+def test_uninstall_keeps_personal_resource_alias(exposure_dir: str, relative: str) -> None:
+    exposed: Final[Path] = getattr(CTX, exposure_dir) / relative
+    alias: Final[Path] = exposed.with_name("personal-alias")
+    alias.symlink_to(exposed.readlink())
+
+    assert not run_pipx_cli(["uninstall", "foo-bar-x"])
+
+    assert (alias.is_symlink(), exposed.is_symlink()) == (True, False)
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.parametrize(
+    ("mode", "kept"),
+    [pytest.param(0o777, True, id="shared"), pytest.param(0o1777, False, id="sticky")],
+)
+@pytest.mark.usefixtures("uv_symlinked_install")
+def test_uninstall_checks_shared_resource_directory(mode: int, *, kept: bool) -> None:
+    manual: Final[Path] = CTX.man_dir / "man1" / "tool.1"
+    manual.parent.chmod(mode)
+
+    assert not run_pipx_cli(["uninstall", "foo-bar-x"])
+
+    assert (manual.is_symlink(), (CTX.venvs / "foo-bar-x").exists()) == (kept, False)
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.usefixtures("uv_symlinked_install")
+def test_uninstall_preserves_another_users_resource(monkeypatch: pytest.MonkeyPatch) -> None:
+    manual: Final[Path] = CTX.man_dir / "man1" / "tool.1"
+    owner: Final[int] = manual.lstat().st_uid
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+
+    assert not run_pipx_cli(["uninstall", "foo-bar-x"])
+
+    assert (manual.is_symlink(), (CTX.venvs / "foo-bar-x").exists()) == (True, False)
 
 
 @pytest.fixture

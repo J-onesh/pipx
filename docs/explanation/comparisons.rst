@@ -27,7 +27,7 @@ environment and expose the tool's console scripts on ``PATH``. Both have a one-s
 run``); ``uvx`` is ``uv tool run``. They differ in where state lives, which extra commands they ship, and how they
 handle managed Python.
 
-pipx keeps the same CLI across pip and uv backends; ``pipx install pipx[uv]`` opts you into uv-speed venv creation
+pipx keeps the same CLI across pip and uv backends; ``pipx install "pipx[uv]"`` opts you into uv-speed venv creation
 without changing any commands. ``uv tool`` ships a smaller per-tool surface, then reuses the rest of ``uv`` for free:
 managed Python, content-addressed cache, lockfiles, :pep:`723` script handling.
 
@@ -187,7 +187,9 @@ Gotchas
 -  ``uv python upgrade`` only bumps patch versions. To move a tool from 3.12 to 3.13 run ``uv tool upgrade --all -p
    3.13``. pipx's equivalent is ``reinstall-all --python python3.13``.
 -  ``uv run --script`` needs a real on-disk path. When ``pipx run script.py`` content arrives via URL or named pipe, the
-   uv backend falls back to building a venv.
+   uv backend builds a virtual environment for the declared dependencies. Save scripts with inline uv settings
+   to a file so uv can read those settings. For a local script with uv settings or a lockfile, ``--python-args``
+   uses ``uv sync --script`` before starting Python.
 
 Picking one
 ===========

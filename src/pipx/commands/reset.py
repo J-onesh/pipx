@@ -1,30 +1,34 @@
 from __future__ import annotations
 
-from pipx.constants import COMPLETION_SECTIONS, MAN_SECTIONS
+from pipx.constants import COMPLETION_SECTIONS, EXIT_CODE_OK, MAN_SECTIONS, ExitCode
 
 __lazy_modules__ = [
     "contextlib",
     "pipx.commands.common",
+    "pipx.commands.transaction",
     "pipx.commands.uninstall",
     "pipx.paths",
     "pipx.trash",
     "pipx.venv",
 ]
 
+import stat
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from pipx.commands.common import get_venv_package_infos, get_venv_resource_paths
+from pipx.commands.common import drop_links_taken_over, get_venv_package_infos, get_venv_resource_paths
+from pipx.commands.transaction import missing_reinstall_venvs, reinstall_metadata
 from pipx.commands.uninstall import UninstallData, uninstall_all
 from pipx.paths import CTX
-from pipx.result import OperationData, OperationResult, OutputMessage, OutputStream
+from pipx.result import OperationData, OperationError, OperationResult, OutputLevel, OutputMessage, OutputStream
 from pipx.trash import rmdir
 from pipx.venv import Venv
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pipx.pipx_metadata_file import PipxMetadata
     from pipx.venv import VenvContainer
 
 
@@ -45,29 +49,22 @@ def reset(
     :param dry_run: list what would be removed without removing it.
     :returns: the result listing the packages and the paths removed.
     """
-    targets: Final[tuple[Path, ...]] = tuple(
-        target
-        for target in (
-            CTX.venvs,
-            CTX.shared_libs,
-            CTX.venv_cache,
-            CTX.standalone_python_cachedir,
-            CTX.logs,
-            CTX.trash,
-        )
-        if target.is_dir()
-    )
+    targets = (CTX.venvs, CTX.shared_libs, CTX.venv_cache, CTX.standalone_python_cachedir, CTX.logs, CTX.trash)
     if dry_run:
         # the exposed apps, manual pages, and completions live outside the pipx home, so list them too or the dry run
         # understates what a real reset unlinks
+        environments: Final[tuple[PipxMetadata, ...]] = tuple(
+            reinstall_metadata(venv_dir)
+            for venv_dir in sorted({*venv_container.iter_venv_dirs(), *missing_reinstall_venvs()})
+        )
         would_remove: Final[tuple[Path, ...]] = (
-            *_exposed_resource_paths(venv_container, local_bin_dir, local_man_dir),
-            *targets,
+            *_exposed_resource_paths(environments, local_bin_dir, local_man_dir),
+            *(target for target in targets if target.is_dir()),
         )
         return OperationResult(
             command=("reset",),
             data=ResetData(
-                packages=tuple(sorted(venv_dir.name for venv_dir in venv_container.iter_venv_dirs())),
+                packages=tuple(sorted({environment.venv_dir.name for environment in environments})),
                 removed=tuple(str(path) for path in would_remove),
             ),
             messages=tuple(
@@ -79,40 +76,63 @@ def reset(
     uninstalled: Final[OperationResult[UninstallData]] = uninstall_all(
         venv_container, local_bin_dir, local_man_dir, verbose=verbose
     )
-    removed: Final[tuple[str, ...]] = tuple(str(target) for target in targets if _remove(target))
+    removed: Final[list[str]] = []
+    errors = list(uninstalled.errors)
+    messages = list(uninstalled.messages)
+    # Uninstalling can create the trash, so check which directories exist after it finishes.
+    for target in targets:
+        try:
+            if not _is_directory(target):
+                continue
+            cleared = _remove(target)
+        except OSError:
+            cleared = False
+        if cleared:
+            removed.append(str(target))
+        else:
+            error = OperationError(code="reset_removal_failed", message=f"Failed to remove {target}.")
+            errors.append(error)
+            messages.append(OutputMessage(text=error.message, stream=OutputStream.STDERR, level=OutputLevel.ERROR))
+    if not errors:
+        messages.append(OutputMessage(text=f"pipx is back to a fresh install under {CTX.home}."))
     return OperationResult(
         command=("reset",),
         data=ResetData(
             packages=tuple(package.environment for package in uninstalled.data.packages),
-            removed=removed,
+            removed=tuple(removed),
         ),
-        messages=(
-            *uninstalled.messages,
-            OutputMessage(text=f"pipx is back to a fresh install under {CTX.home}.", stream=OutputStream.STDOUT),
-        ),
-        exit_code=uninstalled.exit_code,
+        messages=tuple(messages),
+        exit_code=ExitCode(1) if errors else EXIT_CODE_OK,
+        errors=tuple(errors),
+        succeeded=bool(removed) or uninstalled.succeeded,
     )
 
 
 def _exposed_resource_paths(
-    venv_container: VenvContainer, local_bin_dir: Path, local_man_dir: Path
+    environments: tuple[PipxMetadata, ...], local_bin_dir: Path, local_man_dir: Path
 ) -> tuple[Path, ...]:
     exposed: set[Path] = set()
-    for venv_dir in venv_container.iter_venv_dirs():
-        venv = Venv(venv_dir)
-        package_infos = get_venv_package_infos(venv)
-        exposed |= get_venv_resource_paths("app", venv.bin_path, local_bin_dir, package_infos)
+    for environment in environments:
+        venv = Venv(environment.venv_dir)
+        # the metadata of an interrupted reinstall comes from its backup, as the environment may have lost it
+        package_infos = (
+            (environment.main_package, *environment.injected_packages.values())
+            if environment.main_package.package is not None
+            else get_venv_package_infos(venv)
+        )
+        owned = get_venv_resource_paths("app", venv.bin_path, local_bin_dir, package_infos)
         for man_section in MAN_SECTIONS:
-            exposed |= get_venv_resource_paths(
+            owned |= get_venv_resource_paths(
                 "man", venv.man_path / man_section, local_man_dir / man_section, package_infos
             )
         for completion_section in COMPLETION_SECTIONS:
-            exposed |= get_venv_resource_paths(
+            owned |= get_venv_resource_paths(
                 "completion",
                 venv.man_path.parent / completion_section,
                 CTX.completion_dir / completion_section,
                 package_infos,
             )
+        exposed |= drop_links_taken_over(owned, environment.venv_dir)
     return tuple(sorted(exposed))
 
 
@@ -128,20 +148,29 @@ class ResetData(OperationData):
     removed: tuple[str, ...]
 
 
+def _is_directory(target: Path) -> bool:
+    # On Python 3.14 and later, is_dir() also returns False for permission errors.
+    try:
+        return stat.S_ISDIR(target.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def _remove(target: Path) -> bool:
-    if target == CTX.logs:
-        # this command logs into one of these files, and Windows refuses to unlink a file it holds open
-        for entry in target.iterdir():
-            if entry == CTX.log_file:
-                continue
-            if entry.is_dir():
-                rmdir(entry, safe_rm=False)
-            else:
-                with suppress(OSError):
-                    entry.unlink()
-        return True
-    rmdir(target, safe_rm=False)
-    return not target.is_dir()
+    if target != CTX.logs:
+        rmdir(target, safe_rm=False)
+        return not _is_directory(target)
+
+    # Windows refuses to unlink the log this command holds open.
+    for entry in target.iterdir():
+        if entry == CTX.log_file:
+            continue
+        if entry.is_dir():
+            rmdir(entry, safe_rm=False)
+        else:
+            with suppress(OSError):
+                entry.unlink()
+    return all(entry == CTX.log_file for entry in target.iterdir())
 
 
 __all__ = [

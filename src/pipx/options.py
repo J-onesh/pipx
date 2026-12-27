@@ -77,6 +77,7 @@ class EnvironmentOptions:
     :param python_flag_passed: whether ``--python`` was given on the command line.
     :param fetch_python: whether to fetch a missing Python interpreter.
     :param preinstall_packages: packages installed before the main package, or None.
+    :param python_from_snapshot: whether the interpreter came from a trusted snapshot entry.
     """
 
     python: str | None
@@ -84,6 +85,7 @@ class EnvironmentOptions:
     python_flag_passed: bool = False
     fetch_python: FetchPythonOptions = FetchPythonOptions.NEVER
     preinstall_packages: list[str] | None = None
+    python_from_snapshot: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -93,6 +95,7 @@ class ExistingOptions:
     :param force: whether to replace an existing environment.
     :param reinstall: whether the install rebuilds an existing environment.
     :param preserve: whether to keep an existing environment that fails to install.
+    :param replay_injections: whether an interpreter fallback restores the old injections.
     :param upgrade: whether to upgrade the installed package.
     :param upgrade_strategy: the pip upgrade strategy, or None.
     """
@@ -100,6 +103,7 @@ class ExistingOptions:
     force: bool
     reinstall: bool = False
     preserve: bool = False
+    replay_injections: bool = True
     upgrade: bool = False
     upgrade_strategy: str | None = None
 
@@ -114,6 +118,7 @@ class RecordOptions:
     :param replace_lock: whether to replace the lock file.
     :param exposure_enabled: whether exposure is enabled, or None to keep the recorded state.
     :param pinned: whether the environment is pinned, or None to keep the recorded state.
+    :param cooldown_days: the cooldown restored from a saved environment, or None to keep the recorded value.
     """
 
     expected_apps: Sequence[str] = ()
@@ -122,6 +127,7 @@ class RecordOptions:
     replace_lock: bool = False
     exposure_enabled: bool | None = None
     pinned: bool | None = None
+    cooldown_days: int | None = None
 
 
 #: the record options of an install that keeps everything the environment recorded.
@@ -143,6 +149,7 @@ class InstallOptions:
     :param record: what overrides the state the environment recorded.
     :param cooldown: the cooldown applied to the new releases.
     :param emit_output: whether to emit output messages.
+    :param replay_constraints: temporary version constraints to apply without recording the path.
     """
 
     local_bin_dir: Path
@@ -156,6 +163,7 @@ class InstallOptions:
     record: RecordOptions = DEFAULT_RECORD_OPTIONS
     cooldown: CooldownOptions = DEFAULT_COOLDOWN_OPTIONS
     emit_output: bool = True
+    replay_constraints: Path | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -206,7 +214,8 @@ class UninjectOptions:
     verbose: bool
 
 
-# upgrade-all shares this record; skip applies to upgrade-all alone, install, python and venv_args to upgrade alone
+# upgrade-all shares this record; skip applies to upgrade-all alone, while install, python, fetch_python and venv_args
+# apply to upgrade alone
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UpgradeOptions:
     """Options of the upgrade command.
@@ -220,6 +229,7 @@ class UpgradeOptions:
     :param cooldown: the cooldown applied to the new releases.
     :param install: whether to install the package when it is missing.
     :param python: the Python interpreter to upgrade with, or None for the default.
+    :param fetch_python: whether to fetch a missing Python interpreter.
     :param venv_args: extra arguments passed when creating the environment.
     :param skip: the packages to leave out of the upgrade.
     """
@@ -233,8 +243,25 @@ class UpgradeOptions:
     cooldown: CooldownOptions
     install: bool = False
     python: str | None = None
+    fetch_python: FetchPythonOptions = FetchPythonOptions.NEVER
     venv_args: list[str] = field(default_factory=list)
     skip: Sequence[str] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReinstallOverrideOptions:
+    """Options that override recorded installer settings during an upgrade repair.
+
+    :param pip_args: installer arguments from the upgrade that requested the repair.
+    :param cooldown: the cooldown applied in place of the recorded one, when set.
+    :param include_injected: whether ``pip_args`` and ``cooldown`` apply to the injected packages too.
+    :param prefer_recorded_injections: whether to keep compatible recorded versions when restoring injections.
+    """
+
+    pip_args: Sequence[str] = ()
+    cooldown: CooldownOptions = DEFAULT_COOLDOWN_OPTIONS
+    include_injected: bool = False
+    prefer_recorded_injections: bool = True
 
 
 # reinstall-all, repair and the interpreter upgrade rebuild through reinstall; skip applies to reinstall-all alone
@@ -247,8 +274,11 @@ class ReinstallOptions:
     :param python: the Python interpreter to rebuild the environment with.
     :param verbose: whether to print verbose output.
     :param python_flag_passed: whether ``--python`` was given on the command line.
+    :param fetch_python: whether to fetch a missing Python interpreter.
     :param backend: the backend that installs the package.
     :param skip: the packages to leave out of the reinstall.
+    :param overrides: installer settings that override what the environment recorded.
+    :param assume_no_preinstalls: whether the caller confirms installs with missing history used no preinstalls.
     """
 
     local_bin_dir: Path
@@ -256,8 +286,11 @@ class ReinstallOptions:
     python: str
     verbose: bool
     python_flag_passed: bool = False
+    fetch_python: FetchPythonOptions = FetchPythonOptions.NEVER
     backend: BackendOptions = DEFAULT_BACKEND_OPTIONS
     skip: Sequence[str] = ()
+    overrides: ReinstallOverrideOptions = field(default_factory=ReinstallOverrideOptions)
+    assume_no_preinstalls: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -390,6 +423,7 @@ __all__ = [
     "OutdatedOptions",
     "RecordOptions",
     "ReinstallOptions",
+    "ReinstallOverrideOptions",
     "RunInterpreterOptions",
     "RunOptions",
     "SyncOptions",

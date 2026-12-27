@@ -70,10 +70,10 @@ Under the pip backend, pipx lists the executables of a package when you guess wr
     $ pipx run --spec esptool==4.6.2 esptool
     'esptool' executable script not found in package 'esptool'.
     Available executable scripts:
-        esp_rfc2217_server.py - usage: 'pipx run --spec esptool==4.6.2 esp_rfc2217_server.py [arguments?]'
-        espefuse.py - usage: 'pipx run --spec esptool==4.6.2 espefuse.py [arguments?]'
-        espsecure.py - usage: 'pipx run --spec esptool==4.6.2 espsecure.py [arguments?]'
-        esptool.py - usage: 'pipx run --spec esptool==4.6.2 esptool.py [arguments?]'
+        esp_rfc2217_server.py - usage: pipx run --spec esptool==4.6.2 esp_rfc2217_server.py [arguments?]
+        espefuse.py - usage: pipx run --spec esptool==4.6.2 espefuse.py [arguments?]
+        espsecure.py - usage: pipx run --spec esptool==4.6.2 espsecure.py [arguments?]
+        esptool.py - usage: pipx run --spec esptool==4.6.2 esptool.py [arguments?]
 
 Run the one you want with ``--spec``:
 
@@ -82,7 +82,7 @@ Run the one you want with ``--spec``:
     $ pipx run --spec esptool==4.6.2 esptool.py
 
 Package authors can remove this requirement by declaring a :doc:`pipx.run entry point
-<../explanation/making-packages-compatible>` in their metadata.
+<../how-to/make-packages-compatible>` in their metadata.
 
 .. _tutorial-run-cache:
 

@@ -22,7 +22,7 @@ repos:
       - id: yamlfmt
         priority: 3
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: a76b92851fc9eede9f9bc4073eb55202f34eb0df # frozen: 0.39.0
+    rev: 5cd68003238a7d47422b94d96a5fa492667cc92c # frozen: 0.40.0
     hooks:
       - id: check-github-workflows
         priority: 8
@@ -33,36 +33,36 @@ repos:
         priority: 3
         args: ["--wrap", "120"]
         additional_dependencies:
-          - mdformat-mkdocs==5.3.0
+          - mdformat-mkdocs==6.0.2
           - mdformat-gfm==1.0.0
           - mdformat-gfm-alerts==2.1.0
           - mdformat-footnote==0.1.3
           - mdformat-config==0.2.1
-          - mdformat-front-matters==2.0.0
+          - mdformat-front-matters==2.2.0
         exclude: ^(docs/changelog\.md|testdata)
   - repo: https://github.com/tox-dev/pyproject-fmt
-    rev: cffb8ed78a3d00480dc3851da6176824147baa89 # frozen: v2.31.0
+    rev: 6047d757bd7d8cf96bb6abdad75b15edd93f489b # frozen: v2.31.4
     hooks:
       - id: pyproject-fmt
         priority: 3
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: ef6cf06c079dd6b299dfc720b0f14400c9d168e1 # frozen: v0.17.5
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # frozen: v0.17.6
     hooks:
       - id: ruff-check
         priority: 5
         args: ["--fix", "--unsafe-fixes", "--show-fixes", "--exit-non-zero-on-fix"]
   - repo: https://github.com/gaborbernat/simplint-pre-commit
-    rev: "6f12a88d7d6ebf3dd09ebddb1e6541e533d4efe0" # frozen: v0.14.2
+    rev: "6029b8bf79137b9b745060824ecb1ca538b86337" # frozen: v0.15.0
     hooks:
       - id: simplint
         priority: 6
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: ef6cf06c079dd6b299dfc720b0f14400c9d168e1 # frozen: v0.17.5
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # frozen: v0.17.6
     hooks:
       - id: ruff-format
         priority: 7
   - repo: https://github.com/henryiii/flake8-lazy
-    rev: 7f268b3b3aaf7feca756ca610e37971382976365 # frozen: v0.11.0
+    rev: 902f401b8bf051ff7e0acb03c4bee38005204859 # frozen: v1.0.0
     hooks:
       - id: flake8-lazy
         priority: 4

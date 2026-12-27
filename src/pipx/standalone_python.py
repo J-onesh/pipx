@@ -3,6 +3,7 @@ from __future__ import annotations
 from http import HTTPStatus
 
 from pipx.animate import animate
+from pipx.util import PipxError, owner_only_file_lock
 
 __lazy_modules__ = [
     "datetime",
@@ -12,7 +13,6 @@ __lazy_modules__ = [
     "pathlib",
     "pipx",
     "pipx.paths",
-    "pipx.util",
     "platform",
     "shutil",
     "tarfile",
@@ -39,14 +39,11 @@ from urllib.request import Request, urlopen
 
 from pipx import constants
 from pipx.paths import CTX
-from pipx.util import PipxError
 
 if TYPE_CHECKING:
     from collections.abc import Generator
     from http.client import HTTPResponse
     from typing import IO, BinaryIO, TypeIs
-
-    from filelock import BaseFileLock
 
 _LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _PYTHON_PREFIX: Final[re.Pattern[str]] = re.compile(r"[c]?python")
@@ -130,7 +127,8 @@ def download_python_build_standalone(python_version: str, *, override: bool = Fa
 
     # the staging and backup directories of the swap are named after the version, and whatever already has those names
     # is cleared as a leftover, so a second pipx fetching this version must wait instead of deleting a live copy
-    with _version_lock(install_dir):
+    install_dir.parent.mkdir(parents=True, exist_ok=True)
+    with owner_only_file_lock(install_dir.with_name(f".{install_dir.name}.lock")):
         if not override and installed_python.exists():
             # another pipx installed this version while this one waited for the lock
             return str(installed_python)
@@ -161,19 +159,12 @@ def download_python_build_standalone(python_version: str, *, override: bool = Fa
     return str(installed_python)
 
 
-def _version_lock(install_dir: Path) -> BaseFileLock:
-    from filelock import FileLock  # ruff:ignore[import-outside-top-level]  # pulls in asyncio, slows startup
-
-    install_dir.parent.mkdir(parents=True, exist_ok=True)
-    return FileLock(install_dir.with_name(f".{install_dir.name}.lock"))
-
-
 def resolve_python_version(requested_version: str) -> tuple[str, tuple[str, str]]:
     """Return the first standalone build whose version starts with the requested one.
 
     :param requested_version: the version, or its leading parts, such as ``3.13``.
     :returns: the full version, and the download link and digest of its build.
-    :raises PipxError: when no build matches the requested version.
+    :raises NoMatchingPythonError: when no build matches the requested version.
     """
     requested_release: Final[list[str]] = requested_version.split(".")
 
@@ -182,7 +173,7 @@ def resolve_python_version(requested_version: str) -> tuple[str, tuple[str, str]
             return full_version, download_link
 
     msg = f"Unable to acquire a standalone python build matching {requested_version}."
-    raise PipxError(msg)
+    raise NoMatchingPythonError(msg)
 
 
 def list_pythons(*, use_cache: bool = True) -> dict[str, tuple[str, str]]:
@@ -317,6 +308,10 @@ def _backoff_or_raise(error: Exception, attempt: int, url: str) -> None:
     sleep(0.5 * 2 ** (attempt - 1))
 
 
+class NoMatchingPythonError(PipxError):
+    """The standalone release index has no build for the requested version."""
+
+
 @contextmanager
 def _staging_dir(install_dir: Path) -> Generator[Path]:
     # unpack next to install_dir rather than in the system temp dir: from a tmpfs /tmp or another btrfs subvolume,
@@ -447,7 +442,11 @@ def _extract_member(tar: tarfile.TarFile, member: tarfile.TarInfo, dest: Path) -
         with target.open("wb") as handle:
             if source is not None:
                 shutil.copyfileobj(source, handle)
-        target.chmod(member.mode & 0o777)  # drop setuid, setgid, and sticky bits like the data filter
+        # Match tarfile's data filter on Python versions without it.
+        mode = member.mode & 0o755
+        if not mode & 0o100:
+            mode &= ~0o111
+        target.chmod(mode | 0o600)
 
 
 def _install_atomically(source: Path, install_dir: Path) -> None:
@@ -475,6 +474,7 @@ class _PythonIndex(TypedDict):
 __all__ = [
     "GITHUB_API_URL",
     "MACHINE_SUFFIX",
+    "NoMatchingPythonError",
     "download_python_build_standalone",
     "get_latest_python_releases",
     "get_or_update_index",

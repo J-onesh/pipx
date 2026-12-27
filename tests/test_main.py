@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -354,6 +355,24 @@ def test_cli_accepts_unset_fetch_python_env(fetch_python_env: _FetchPythonEnv) -
     assert run_pipx_cli(_ENVIRONMENT_VALUE) == 0
 
 
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_cli_wraps_missing_interpreter_for_stdout(
+    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    monkeypatch.setenv("COLUMNS", "invalid")
+    mocker.patch.object(
+        os,
+        "get_terminal_size",
+        autospec=True,
+        side_effect=lambda fd: os.terminal_size((240 if fd == sys.stdout.fileno() else 40, 24)),
+    )
+    interpreter = "./missing/interpreters/this-python-executable-does-not-exist"
+
+    assert run_pipx_cli(["install", "--fetch-python=never", "--python", interpreter, "pycowsay"]) == 1
+
+    assert f"'{interpreter}'" in capfd.readouterr().out
+
+
 class _FetchPythonEnv(Protocol):
     def __call__(self, invalid: bool, fetch_python_raw: str | None, missing_raw: str | None) -> None: ...
 
@@ -458,6 +477,19 @@ def test_get_pip_args_rejects_empty_index_in_pip_args(pip_args: str, option: str
 
 
 @pytest.mark.parametrize(
+    ("pip_args", "option"),
+    [
+        pytest.param("--find-links=", "--find-links", id="find-links"),
+        pytest.param("-qf=", "-f", id="short-attached"),
+        pytest.param("--project ' '", "--project", id="uv-project"),
+    ],
+)
+def test_get_pip_args_rejects_empty_path(pip_args: str, option: str) -> None:
+    with pytest.raises(PipxError, match=f"^{option} is empty"):
+        get_pip_args(argparse.Namespace(pip_args=pip_args))
+
+
+@pytest.mark.parametrize(
     "pip_args",
     [
         pytest.param("--index-url", id="missing-value"),
@@ -471,6 +503,14 @@ def test_get_pip_args_keeps_non_empty_index_in_pip_args(pip_args: str) -> None:
 
 _LOCAL: Final[pytest.ParameterSet] = pytest.param("OVERRIDE_PIPX_HOME", [], id="local")
 _GLOBAL: Final[pytest.ParameterSet] = pytest.param("OVERRIDE_PIPX_GLOBAL_HOME", ["--global"], id="global")
+_LOCKED_USER_LOG_DIR: Final[pytest.ParameterSet] = pytest.param("locked/logs", id="locked-logs")
+# an empty value counts as unset, which also hides whatever the shell running the tests exports
+_GLOBAL_FOLDER_VARIABLES: Final[tuple[str, ...]] = (
+    "PIPX_GLOBAL_HOME",
+    "PIPX_GLOBAL_BIN_DIR",
+    "PIPX_GLOBAL_MAN_DIR",
+    "PIPX_GLOBAL_COMPLETION_DIR",
+)
 
 
 @_SKIP_WITHOUT_PERMISSIONS
@@ -482,6 +522,25 @@ def test_read_only_command_runs_without_writable_home(locked_home: Path, flags: 
 
 
 @_SKIP_WITHOUT_PERMISSIONS
+@pytest.mark.parametrize("user_log_dir", [_LOCKED_USER_LOG_DIR], indirect=True)
+@pytest.mark.parametrize(("locked_home", "flags"), [_LOCAL, _GLOBAL], indirect=["locked_home"])
+def test_environment_without_log(locked_home: Path, flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert run_pipx_cli([*_ENVIRONMENT_VALUE, *flags]) == 0
+    assert (capsys.readouterr().out, CTX.log_file) == (f"{locked_home}\n", None)
+
+
+@_SKIP_WITHOUT_PERMISSIONS
+@pytest.mark.parametrize("user_log_dir", [_LOCKED_USER_LOG_DIR], indirect=True)
+@pytest.mark.parametrize(("locked_home", "flags"), [_LOCAL, _GLOBAL], indirect=["locked_home"])
+def test_list_without_log(locked_home: Path, flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    del locked_home
+    assert run_pipx_cli(["list", *flags]) == 0
+    assert "nothing has been installed with pipx" in capsys.readouterr().err
+    assert CTX.log_file is None
+
+
+@_SKIP_WITHOUT_PERMISSIONS
+@pytest.mark.parametrize("user_log_dir", [_LOCKED_USER_LOG_DIR], indirect=True)
 @pytest.mark.parametrize(
     ("locked_home", "flags", "fix"),
     [
@@ -497,13 +556,142 @@ def test_read_only_command_runs_without_writable_home(locked_home: Path, flags: 
     ],
     indirect=["locked_home"],
 )
-def test_unwritable_home_reports_error(
-    locked_home: Path, capsys: pytest.CaptureFixture[str], flags: list[str], fix: str
+def test_unwritable_log_directory_reports_error(
+    locked_home: Path,
+    user_log_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    mocker: MockerFixture,
+    *,
+    flags: list[str],
+    fix: str,
 ) -> None:
+    del locked_home
+    mocker.patch.dict(os.environ, dict.fromkeys(_GLOBAL_FOLDER_VARIABLES, ""))
+
     assert (run_pipx_cli(["install", *flags, "pycowsay"]), capsys.readouterr().err) == (
         1,
-        f"Cannot create {locked_home}: permission denied; {fix}.\n",
+        f"Cannot open the pipx log at {user_log_dir}: Permission denied; {fix}.\n",
     )
+
+
+@_SKIP_WITHOUT_PERMISSIONS
+@pytest.mark.parametrize(
+    ("locked_home", "flags", "environment", "fix"),
+    [
+        pytest.param(
+            *_LOCAL.values, {}, "point PIPX_HOME, PIPX_BIN_DIR and PIPX_MAN_DIR at writable directories", id="local"
+        ),
+        pytest.param(
+            *_GLOBAL.values,
+            {},
+            "run pipx with sudo, or point PIPX_GLOBAL_HOME, PIPX_GLOBAL_BIN_DIR and PIPX_GLOBAL_MAN_DIR at writable"
+            " directories",
+            id="global",
+        ),
+        pytest.param(
+            *_GLOBAL.values,
+            {"PIPX_GLOBAL_HOME": "/srv/pipx", "PIPX_GLOBAL_BIN_DIR": " ", "PIPX_GLOBAL_MAN_DIR": "/srv/man"},
+            "run pipx with sudo --preserve-env=PIPX_GLOBAL_HOME,PIPX_GLOBAL_MAN_DIR, or point PIPX_GLOBAL_HOME,"
+            " PIPX_GLOBAL_BIN_DIR and PIPX_GLOBAL_MAN_DIR at writable directories",
+            id="global-custom-folders",
+        ),
+    ],
+    indirect=["locked_home"],
+)
+def test_unwritable_home_reports_error(
+    locked_home: Path,
+    capsys: pytest.CaptureFixture[str],
+    mocker: MockerFixture,
+    *,
+    flags: list[str],
+    environment: dict[str, str],
+    fix: str,
+) -> None:
+    mocker.patch.dict(os.environ, dict.fromkeys(_GLOBAL_FOLDER_VARIABLES, "") | environment)
+
+    assert (run_pipx_cli(["install", *flags, "pycowsay"]), capsys.readouterr().err) == (
+        1,
+        f"Cannot create {locked_home}: Permission denied; {fix}.\n",
+    )
+
+
+@SKIP_IF_WINDOWS
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_global_home_forbidden_even_for_root_skips_sudo(
+    capsys: pytest.CaptureFixture[str], mocker: MockerFixture
+) -> None:
+    mocker.patch.dict(os.environ, dict.fromkeys(_GLOBAL_FOLDER_VARIABLES, "") | {"PIPX_GLOBAL_HOME": "/srv/pipx"})
+    mocker.patch.object(
+        main,
+        "mkdir",
+        autospec=True,
+        side_effect=PermissionError(errno.EPERM, "Operation not permitted", "/srv/pipx/venvs"),
+    )
+
+    assert (run_pipx_cli(["install", "--global", "pycowsay"]), capsys.readouterr().err) == (
+        1,
+        (
+            "Cannot create /srv/pipx/venvs: Operation not permitted; point PIPX_GLOBAL_HOME, PIPX_GLOBAL_BIN_DIR and"
+            " PIPX_GLOBAL_MAN_DIR at writable directories.\n"
+        ),
+    )
+
+
+@pytest.mark.parametrize("relative_path", [pytest.param(".", id="home"), pytest.param("venvs", id="venvs")])
+def test_file_blocks_install(relative_path: str, capsys: pytest.CaptureFixture[str]) -> None:
+    file = CTX.venvs.parent / relative_path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("keep me", encoding="utf-8")
+
+    assert run_pipx_cli(["install", "pycowsay"]) == 1
+
+    stdout, stderr = capsys.readouterr()
+    assert not stdout
+    assert stderr.startswith((f"Cannot create {file}:", f"Cannot create {CTX.venvs}:"))
+    assert "move the file blocking the directory" in stderr
+    assert file.read_text(encoding="utf-8") == "keep me"
+
+
+def test_list_with_file_blocking_home(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    home = CTX.venvs.parent
+    home.parent.mkdir(parents=True, exist_ok=True)
+    home.touch()
+
+    assert run_pipx_cli(["list", "--json"]) == 0
+
+    assert json.loads(capsys.readouterr().out)["venvs"] == {}
+    assert CTX.log_file in (tmp_path / "fallback_logs").glob("cmd_*.log")
+
+
+def test_prune_without_writable_cache_tags(capsys: pytest.CaptureFixture[str], mocker: MockerFixture) -> None:
+    mocker.patch.object(Path, "write_text", autospec=True, side_effect=PermissionError)
+
+    assert run_pipx_cli(["interpreter", "prune", "--output", "json"]) == 0
+
+    stdout, stderr = capsys.readouterr()
+    assert not stderr
+    assert json.loads(stdout)["data"] == {"interpreters": [], "removed": [], "upgraded": []}
+
+
+def test_file_blocks_fallback_log(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    CTX.logs.parent.mkdir(parents=True)
+    CTX.logs.touch()
+    fallback = tmp_path / "fallback_logs"
+    fallback.touch()
+
+    assert run_pipx_cli(["install", "--output", "json", "pycowsay"]) == 1
+
+    stdout, stderr = capsys.readouterr()
+    assert not stderr
+    (error,) = json.loads(stdout)["errors"]
+    assert error["code"] == "pipx_error"
+    assert error["message"].startswith(f"Cannot open the pipx log at {fallback}:")
+    assert "move the file blocking the directory" in error["message"]
+
+
+@pytest.fixture
+def user_log_dir(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    return tmp_path / getattr(request, "param", "logs")
 
 
 @pytest.fixture
@@ -513,10 +701,12 @@ def locked_home(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
+    *,
+    user_log_dir: Path,
 ) -> Iterator[Path]:
     del pipx_temp_env
     # the log file falls back to the user log directory, keep it inside the test
-    mocker.patch("platformdirs.user_log_path", autospec=True, return_value=tmp_path / "logs")
+    mocker.patch("platformdirs.user_log_path", autospec=True, return_value=user_log_dir)
     (locked := tmp_path / "locked").mkdir(mode=0o500)
     monkeypatch.setattr(paths, request.param, home := locked / "pipx")
     CTX.make_local()
@@ -652,7 +842,9 @@ def test_cli_uv_missing_fails(mocker: MockerFixture, capsys: pytest.CaptureFixtu
     mocker.patch("pipx.backends.uv.find_uv_binary", return_value=(None, "missing"), autospec=True)
     assert run_pipx_cli(["install", "--backend", "uv", "pycowsay"]) == 1
 
-    assert "uv' executable could not be found" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "uv' executable could not be found" in err
+    assert '`pipx install "pipx[uv]"`' in err
 
 
 @pytest.mark.usefixtures("pipx_temp_env")
@@ -669,6 +861,20 @@ def test_package_is_path_hides_url_credentials(capsys: pytest.CaptureFixture[str
     assert run_pipx_cli(["upgrade", spec])
 
     assert f"'{redact_url_credentials(spec)}' looks like a path" in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.usefixtures("pipx_temp_env")
+def test_package_is_path_json_message_is_not_wrapped(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COLUMNS", "40")
+
+    assert run_pipx_cli(["upgrade", "--output", "json", "a-long-namespace/with-a-long-package-name"])
+
+    assert json.loads(capsys.readouterr().out)["errors"][0]["message"] == (
+        "Error: 'a-long-namespace/with-a-long-package-name' looks like a path. "
+        "Expected the name of an installed package."
+    )
 
 
 @pytest.mark.usefixtures("pipx_temp_env")

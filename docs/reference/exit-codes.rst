@@ -10,8 +10,8 @@ exits non-zero. The named codes below come from ``pipx.constants``; each maps to
 interpreter belongs to that environment. With ``--output json``, failed environments appear in ``errors`` and only
 successfully reinstalled environments appear in ``data.environments``.
 
-``cache purge`` exits with ``1`` if it fails to remove a cached environment. See :doc:`json-output` for the result
-format.
+``cache purge``, ``interpreter prune``, ``manifest sync --prune``, and ``reset`` exit with ``1`` if any removal fails,
+even when others succeed. See :doc:`json-output` for the result format.
 
 .. list-table::
     :header-rows: 1
@@ -37,7 +37,7 @@ format.
       - ``uninstall`` targeted an environment that does not exist.
     - - ``1``
       - ``EXIT_CODE_UNINSTALL_ERROR``
-      - ``uninstall`` failed to remove the environment.
+      - ``uninstall`` or ``uninstall-all`` failed to remove an environment.
     - - ``1``
       - ``EXIT_CODE_REINSTALL_VENV_NONEXISTENT``
       - ``reinstall`` targeted an environment that does not exist.

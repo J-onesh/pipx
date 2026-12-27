@@ -4,9 +4,12 @@ from pipx.animate import animate
 from pipx.constants import ExitCode
 
 __lazy_modules__ = [
+    "collections",
     "packaging",
     "pipx",
+    "pipx.commands.common",
     "pipx.commands.reinstall",
+    "pipx.commands.transaction",
     "pipx.options",
     "pipx.paths",
     "pipx.pipx_metadata_file",
@@ -18,13 +21,16 @@ __lazy_modules__ = [
 
 import logging
 import subprocess
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
 from packaging import version
 
 from pipx import constants
+from pipx.commands.common import resolve_recorded_path
 from pipx.commands.reinstall import reinstall
+from pipx.commands.transaction import missing_reinstall_venvs, reinstall_metadata
 from pipx.options import ReinstallOptions
 from pipx.paths import CTX
 from pipx.pipx_metadata_file import PipxMetadata
@@ -49,12 +55,12 @@ def list_interpreters(
     :param venv_container: the container of the environments, to find which ones use each interpreter.
     :returns: the result listing the interpreters and the environments that use them.
     """
-    venvs: Final[list[Venv]] = _venvs_using_standalone_interpreter(venv_container)
+    users: Final[dict[str, list[PipxMetadata]]] = _standalone_interpreter_users(venv_container)
     output: Final[list[str]] = [f"Standalone interpreters are in {CTX.standalone_python_cachedir}"]
     listed: Final[list[_Interpreter]] = []
-    for interpreter in _installed_standalone_interpreters():
+    for interpreter in sorted(_installed_standalone_interpreters(), key=lambda path: path.name):
         output.append(f"Python {interpreter.name}")
-        if used_in := [venv.pipx_metadata for venv in _interpreter_users(interpreter, venvs)]:
+        if used_in := users.get(interpreter.name, []):
             output.append("    Used in:")
             output.extend(f"     - {p.main_package.package} {p.main_package.package_version}" for p in used_in)
         else:
@@ -73,13 +79,25 @@ def list_interpreters(
     )
 
 
-def _venvs_using_standalone_interpreter(venv_container: VenvContainer) -> list[Venv]:
-    venvs: Final[list[Venv]] = []
-    for venv_dir in venv_container.iter_venv_dirs():
+def _standalone_interpreter_users(venv_container: VenvContainer) -> dict[str, list[PipxMetadata]]:
+    users: Final[defaultdict[str, list[PipxMetadata]]] = defaultdict(list)
+    for venv_dir in sorted(set(venv_container.iter_venv_dirs()) | missing_reinstall_venvs()):
         with venv_container.venv_lock(venv_dir):
-            if (venv := Venv(venv_dir)).pipx_metadata.source_interpreter:
-                venvs.append(venv)
-    return venvs
+            venv = reinstall_metadata(venv_dir)
+        for build_name in _standalone_build_names(venv.source_interpreter):
+            users[build_name].append(venv)
+    return users
+
+
+def _standalone_build_names(source_interpreter: Path | None) -> list[str]:
+    if source_interpreter is None or not source_interpreter.is_absolute():
+        return []
+    # the path as written counts too, so prune keeps a build named through a link or one that cannot be resolved
+    pairs: Final[list[tuple[Path, Path]]] = [(source_interpreter, CTX.standalone_python_cachedir)]
+    source = resolve_recorded_path(source_interpreter)
+    if source is not None and (cache := resolve_recorded_path(CTX.standalone_python_cachedir)) is not None:
+        pairs.insert(0, (source, cache))
+    return list(dict.fromkeys(path.relative_to(root).parts[0] for path, root in pairs if root in path.parents))
 
 
 def _installed_standalone_interpreters() -> list[Path]:
@@ -88,14 +106,6 @@ def _installed_standalone_interpreters() -> list[Path]:
         python_dir
         for python_dir in CTX.standalone_python_cachedir.iterdir()
         if python_dir.is_dir() and not python_dir.name.startswith(".")
-    ]
-
-
-def _interpreter_users(interpreter: Path, venvs: list[Venv]) -> list[Venv]:
-    return [
-        venv
-        for venv in venvs
-        if venv.pipx_metadata.source_interpreter and venv.pipx_metadata.source_interpreter.is_relative_to(interpreter)
     ]
 
 
@@ -125,22 +135,40 @@ def prune_interpreters(
     """Remove the standalone Python interpreters that no environment uses.
 
     :param venv_container: the container of the environments, to find which interpreters are in use.
-    :returns: the result listing the removed interpreters.
+    :returns: the result listing the removed interpreters and any failures.
     """
-    venvs: Final[list[Venv]] = _venvs_using_standalone_interpreter(venv_container)
+    users: Final[dict[str, list[PipxMetadata]]] = _standalone_interpreter_users(venv_container)
     removed: Final[list[str]] = []
+    errors: Final[list[OperationError]] = []
     for interpreter in _installed_standalone_interpreters():
-        if _interpreter_users(interpreter, venvs):
+        if interpreter.name in users:
             continue
-        rmdir(interpreter, safe_rm=True)
-        removed.append(interpreter.name)
-    report: Final[str] = (
-        "\n".join(["Removed:", *(f" - Python {name}" for name in removed)]) if removed else "Nothing to remove"
+        rmdir(interpreter)
+        if interpreter.is_dir():
+            errors.append(
+                OperationError(
+                    code="interpreter_prune_failed",
+                    message=f"Failed to remove standalone interpreter {interpreter}.",
+                ),
+            )
+        else:
+            removed.append(interpreter.name)
+
+    messages: Final[list[OutputMessage]] = []
+    if removed:
+        messages.append(OutputMessage(text="\n".join(["Removed:", *(f" - Python {name}" for name in removed)])))
+    elif not errors:
+        messages.append(OutputMessage(text="Nothing to remove"))
+    messages.extend(
+        OutputMessage(text=error.message, stream=OutputStream.STDERR, level=OutputLevel.ERROR) for error in errors
     )
     return OperationResult(
         command=("interpreter", "prune"),
         data=InterpreterData(interpreters=(), removed=tuple(removed), upgraded=()),
-        messages=(OutputMessage(text=report),),
+        messages=tuple(messages),
+        exit_code=ExitCode(1 if errors else 0),
+        errors=tuple(errors),
+        succeeded=bool(removed),
     )
 
 
@@ -277,25 +305,27 @@ class _BuildUpgrade:
 def _record_upgrade_error(
     error: PipxError | OSError, *, subject: str, environment: str | None, state: _UpgradeState
 ) -> None:
-    text = f"Could not upgrade {subject}. {error}"
-    backend_output = error.backend_output if isinstance(error, PipxError) else ""
+    prefix: Final[str] = f"Could not upgrade {subject}."
+    if isinstance(error, PipxError):
+        reason, backend_output = error.raw_message, error.backend_output
+    else:
+        reason, backend_output = str(error), ""
     state.errors.append(
         OperationError(
             code="interpreter_upgrade_failed",
-            message=f"{text}\n{backend_output}" if backend_output else text,
+            message=f"{prefix} {reason}",
             environment=environment,
+            backend_output=backend_output,
         )
     )
-    state.messages.append(OutputMessage(text=text, stream=OutputStream.STDERR, level=OutputLevel.ERROR))
+    state.messages.append(OutputMessage(text=f"{prefix} {error}", stream=OutputStream.STDERR, level=OutputLevel.ERROR))
 
 
 def _pending_upgrade(
     metadata: PipxMetadata, upgrades: dict[str, _BuildUpgrade]
 ) -> tuple[_BuildUpgrade, version.Version] | None:
-    source = metadata.source_interpreter
-    if source is None or not source.is_relative_to(CTX.standalone_python_cachedir):
-        return None
-    if (upgrade := upgrades.get(next(iter(source.relative_to(CTX.standalone_python_cachedir).parts), ""))) is None:
+    names: Final[list[str]] = _standalone_build_names(metadata.source_interpreter)
+    if (upgrade := next((upgrades[name] for name in names if name in upgrades), None)) is None:
         return None
     old = upgrade.old_version
     if isinstance(recorded := metadata.python_version, str):

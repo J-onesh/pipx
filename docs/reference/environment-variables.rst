@@ -2,8 +2,9 @@
  Environment variables
 #######################
 
-pipx has no user configuration file. Every setting is an environment variable, all of them optional. Run ``pipx
-environment`` to print each variable as set in your environment, followed by the values pipx derives from them.
+pipx reads its settings from optional environment variables. A pipx path variable or ``PIPX_DEFAULT_PYTHON`` containing
+only whitespace counts as unset. Run ``pipx environment`` to see the original values and the settings pipx derives from
+them.
 
 With ``pipx environment --value VARIABLE`` (or ``-V``), pipx prints the value it computes for a variable that the full
 output lists under ``Derived values``: the read-only values below, and the settable paths and flags pipx resolves, such
@@ -45,8 +46,9 @@ instead:
     - - ``PIPX_SHARED_LIBS``
       - Override the shared libraries directory. pipx ignores it with ``--global``. Default: ``$PIPX_HOME/shared``.
     - - ``PIPX_DEFAULT_PYTHON``
-      - Python interpreter used when ``--python`` is not passed: a path, or a command name (``python3.12``) or version
-        (``3.12``) looked up on ``PATH``. Default: the interpreter running pipx (``sys.executable``); on Windows,
+      - Python interpreter used when ``--python`` is not passed: a path, a command name on ``PATH`` (``python3.12``),
+        or a version (``3.12``) resolved like ``--python``, without downloading an interpreter. Default: the interpreter
+        running pipx (``sys.executable``); on Windows,
         unless pipx runs inside a venv, the ``py`` launcher's default Python or ``python`` on ``PATH``.
     - - ``PIPX_DEFAULT_BACKEND``
       - Backend for new venvs, ``pip`` or ``uv``. Default: ``uv`` when `uv <https://docs.astral.sh/uv/>`_ 0.9.17 or
@@ -56,7 +58,8 @@ instead:
         ``install-all``, ``inject``, ``upgrade``, ``upgrade-all`` and ``run``. An explicit ``--cooldown`` wins, and
         ``--cooldown 0`` opts a single command out. A locked install ignores it. Default: unset.
     - - ``PIPX_FETCH_PYTHON``
-      - When to fetch a standalone Python build: ``always``, ``missing``, or ``never``. Default: ``never``.
+      - When to fetch a standalone Python build: ``always``, ``missing``, or ``never``. Leading and trailing
+        whitespace is ignored. A blank value selects the default, ``never``.
     - - ``PIPX_FETCH_MISSING_PYTHON``
       - Deprecated alias for ``PIPX_FETCH_PYTHON=missing``. Default: unset.
     - - ``PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE``
@@ -80,12 +83,26 @@ instead:
     ``PIP_KEYRING_PROVIDER`` to ``subprocess``. See :doc:`Troubleshoot <../how-to/troubleshoot>` if ``pip`` behaves
     unexpectedly.
 
+    For package installs and outdated checks, pip runs from the pipx home. Relative locations in installer variables
+    such as ``PIP_FIND_LINKS``, ``PIP_CONFIG_FILE`` and ``UV_INDEX`` resolve from the directory where you ran pipx.
+    An explicit uv working directory changes that base. uv resolves bare index names against its configuration and the
+    caller’s directory. Use absolute paths inside configuration and requirements files.
+
 Legacy fallback home
 ====================
 
 If a legacy home directory already exists on disk, pipx keeps its virtual environments there instead of the
 ``PIPX_HOME`` default: ``~/.local/pipx`` on any platform, and ``~\pipx`` on Windows. pipx uses them only when present
 and when ``PIPX_HOME`` is unset. See :doc:`Configure paths <../how-to/configure-paths>` to migrate off them.
+
+In a Linux GitHub Actions container running as root with ``HOME=/github/home``, pipx checks whether another account
+can change its default home path. If that check fails, pipx uses ``.pipx-github-actions`` in root's account home
+(usually ``/root/.pipx-github-actions``). This applies when the standard and legacy homes are absent, no
+``PIPX_HOME`` or XDG directory override is set, and the account home passes the permission check.
+
+pipx keeps the logs, caches, and virtual environments there. Apps, man pages, and completions go under the same
+directory by default. An explicit destination still takes priority. For example, with ``PIPX_BIN_DIR=/usr/bin``,
+``pipx install poetry`` exposes ``/usr/bin/poetry`` while its environment lives under ``/root/.pipx-github-actions``.
 
 On Unix, a pipx installation that manages itself recovers ``PIPX_HOME`` and ``PIPX_DEFAULT_PYTHON`` from its own
 virtual environment when those variables are unset, and ``PIPX_BIN_DIR`` when pipx was launched through its exposed

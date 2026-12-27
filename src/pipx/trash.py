@@ -34,7 +34,7 @@ def rmdir_via_trash(path: Path) -> None:
 
 
 def _get_trash_file(path: Path) -> Path:
-    CTX.trash.mkdir(exist_ok=True)
+    CTX.trash.mkdir(mode=0o755, exist_ok=True)
     prefix: Final[str] = "".join(random.choices(string.ascii_lowercase, k=8))  # ruff:ignore[suspicious-non-cryptographic-random-usage]  # temp filename, not security-sensitive
     return CTX.trash / f"{prefix}.{path.name}"
 
@@ -70,7 +70,7 @@ def safe_unlink(file: Path) -> None:
 
     :param file: the file or link to remove, nothing happens when it does not exist.
     """
-    if not file.is_file() and not file.is_symlink():
+    if not file.is_symlink() and not file.is_file():
         return
     try:
         file.unlink()
