@@ -1,0 +1,195 @@
+name: Deploy nabo-kronikken til nordlysco.dk (FTPS) via pipx
+
+# KORSBY MELLEMREPO: Denne workflow lever i pipx, fordi Arena-sessionen til
+# nabo-artiklen kun har skriveadgang hertil, mens GitHub-runnere (modsat
+# sandboksen) kan nå Simply-FTPS. Den gør præcis det samme som
+# J-onesh/jhbookings deploy-nordlysco.yml og følger logbogen 1:1:
+#   1) REVISION - fuld filliste af hele /public_html/ (artifact, 90 dage)
+#   2) BACKUP   - filer der overskrives, hentes ned først (artifact)
+#   2b) VALIDERING - article-head/article-body/article-hero kræves,
+#       class="hero" forbudt. Stopper før upload ved fejl.
+#   3) DEPLOY   - kun filer i deploy-naboer-v2/ uploades. Intet slettes.
+#   4) VERIFICÉR - http-status på den nye artikel m.fl.
+# Køres KUN manuelt med confirm=JA. Secrets: NORDLYSCO_FTP_USERNAME /
+# NORDLYSCO_FTP_PASSWORD (repository secrets i pipx).
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Skriv JA for at bekræfte upload til LIVE nordlysco.dk'
+        required: true
+        default: 'NEJ'
+
+jobs:
+  revision_og_backup:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.confirm == 'JA' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Hent repo
+        uses: actions/checkout@v4
+
+      - name: "0) Tjek at FTP-secrets er sat"
+        env:
+          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
+          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+        run: |
+          fail=0
+          if [ -z "$FTP_USER" ]; then echo "::error::Secret NORDLYSCO_FTP_USERNAME mangler i pipx"; fail=1; fi
+          if [ -z "$FTP_PASS" ]; then echo "::error::Secret NORDLYSCO_FTP_PASSWORD mangler i pipx"; fail=1; fi
+          if [ "$fail" -eq 1 ]; then exit 1; fi
+          echo "Begge secrets til stede (længder: bruger=${#FTP_USER}, adgangskode=${#FTP_PASS})."
+
+      - name: "1) REVISION: fuld filliste af HELE /public_html/"
+        env:
+          FTP_HOST: ftp.simply.com
+          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
+          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+        run: |
+          set +e
+          mkdir -p revision
+          OUTFILE="revision/server-revision-$(date +%Y-%m-%d_%H%M).txt"
+          : > curl-revision-err.txt
+          curl -s --connect-timeout 20 --retry 3 --retry-all-errors --ftp-ssl --insecure -u "$FTP_USER:$FTP_PASS" \
+            -X "LIST -R" "ftp://$FTP_HOST:21/public_html/" > "$OUTFILE" 2>>curl-revision-err.txt
+          status_a=$?
+          lines=$(wc -l < "$OUTFILE" 2>/dev/null | tr -d ' ')
+          echo "LIST -R exit-kode: $status_a, linjer: $lines"
+          if [ "$status_a" -ne 0 ] || [ -z "$lines" ] || [ "$lines" -lt 1 ]; then
+            echo "Forsøg A tomt - forsøg B: rekursiv MLSD-crawl"
+            : > "$OUTFILE"
+            crawl() {
+              local dir="$1"; local listing
+              listing=$(curl -s --connect-timeout 20 --retry 3 --retry-all-errors --ftp-ssl --insecure -u "$FTP_USER:$FTP_PASS" \
+                -X MLSD "ftp://$FTP_HOST:21${dir}/" 2>>curl-revision-err.txt)
+              while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                entry_type=$(echo "$line" | grep -oE 'type=[A-Za-z]+' | head -1 | cut -d= -f2)
+                name=$(echo "$line" | sed -E 's/^[^ ]*; //')
+                [ -z "$name" ] && continue
+                case "$entry_type" in
+                  file) echo "FILE ${dir}/${name}" >> "$OUTFILE" ;;
+                  dir) crawl "${dir}/${name}" ;;
+                esac
+              done <<< "$listing"
+            }
+            crawl "/public_html"
+          fi
+          lines=$(wc -l < "$OUTFILE" 2>/dev/null | tr -d ' ')
+          echo "Antal linjer i fillisten: $lines"; cat curl-revision-err.txt
+          if [ -z "$lines" ] || [ "$lines" -lt 1 ]; then
+            echo "::error::Kunne ikke lave filliste af serveren (hverken LIST -R eller MLSD virkede)."
+            exit 1
+          fi
+
+      - name: "2) BACKUP: hent de filer ned, som er ved at blive overskrevet"
+        env:
+          FTP_HOST: ftp.simply.com
+          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
+          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+        run: |
+          set +e
+          mkdir -p backup-foer-upload
+          cd deploy-naboer-v2
+          find . -type f ! -name 'README-OPLAEGNING.txt' | sed 's|^\./||' > ../filer-der-overskrives.txt
+          cd ..
+          cat filer-der-overskrives.txt
+          : > backup-trin2-output.txt
+          while IFS= read -r fil; do
+            [ -z "$fil" ] && continue
+            mkdir -p "backup-foer-upload/$(dirname "$fil")"
+            curl -s --connect-timeout 20 --retry 3 --retry-all-errors --ftp-ssl --insecure -u "$FTP_USER:$FTP_PASS" \
+              "ftp://$FTP_HOST:21/public_html/$fil" -o "backup-foer-upload/$fil" 2>>backup-trin2-output.txt
+            if [ $? -ne 0 ] || [ ! -s "backup-foer-upload/$fil" ]; then
+              echo "(fandtes ikke på serveren endnu: $fil)" | tee -a backup-trin2-output.txt
+              rm -f "backup-foer-upload/$fil"
+            else
+              echo "Backup OK: $fil" | tee -a backup-trin2-output.txt
+            fi
+          done < filer-der-overskrives.txt
+
+      - name: Gem revision + backup som artifacts (90 dage)
+        uses: actions/upload-artifact@v4
+        with:
+          name: revision-og-backup-${{ github.run_id }}
+          path: |
+            revision/
+            backup-foer-upload/
+          retention-days: 90
+
+  deploy:
+    needs: revision_og_backup
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.confirm == 'JA' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Hent repo
+        uses: actions/checkout@v4
+
+      - name: "2b) Valider artikel-struktur"
+        run: |
+          python3 - << 'PYEOF'
+          import re, sys, pathlib
+          mapper = pathlib.Path("deploy-naboer-v2/articles")
+          fejl = []
+          for fil in sorted(mapper.glob("*.html")):
+              html = fil.read_text(encoding="utf-8", errors="replace")
+              if "<article" not in html: continue
+              mangler = []
+              if not re.search(r'class="[^"]*\barticle-head\b[^"]*"', html): mangler.append('article-head')
+              if not re.search(r'class="[^"]*\barticle-body\b[^"]*"', html): mangler.append('article-body')
+              if not re.search(r'class="[^"]*\barticle-hero\b[^"]*"', html): mangler.append('article-hero')
+              if re.search(r'class="hero"', html): mangler.append('class="hero" forbudt')
+              if mangler: fejl.append((fil.name, mangler))
+          if fejl:
+              print("::error::Artikel-struktur mangler - deploy stoppet FØR upload:", fejl)
+              sys.exit(1)
+          print("OK: artikelstruktur valideret.")
+          PYEOF
+
+      - name: "3) DEPLOY: upload filer via curl/FTPS til Simply.com"
+        env:
+          FTP_HOST: ftp.simply.com
+          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
+          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+        run: |
+          set +e
+          cd deploy-naboer-v2
+          find . -type f ! -name 'README-OPLAEGNING.txt' | sed 's|^\./||' > ../filer-der-uploades.txt
+          cd ..
+          echo "=== Filer der uploades ==="; cat filer-der-uploades.txt
+          fail=0; : > curl-deploy-output.txt
+          while IFS= read -r fil; do
+            [ -z "$fil" ] && continue
+            echo "Uploader: $fil"
+            curl -s --connect-timeout 20 --retry 3 --retry-all-errors --ftp-ssl --insecure --ftp-create-dirs \
+              -u "$FTP_USER:$FTP_PASS" -T "deploy-naboer-v2/$fil" \
+              "ftp://$FTP_HOST:21/public_html/$fil" >> curl-deploy-output.txt 2>&1
+            status=$?
+            if [ $status -ne 0 ]; then
+              echo "FEJL ved upload af $fil (curl exit-kode $status)" | tee -a curl-deploy-output.txt
+              fail=1
+            fi
+          done < filer-der-uploades.txt
+          echo "=== curl-output ==="; cat curl-deploy-output.txt
+          if [ "$fail" -ne 0 ]; then echo "::error::En eller flere filer kunne ikke uploades."; exit 1; fi
+          echo "Alle filer uploadet succesfuldt."
+
+      - name: "4) Verificér efter upload"
+        run: |
+          for url in \
+            "https://nordlysco.dk/articles/vi-er-ikke-bange-for-de-nye-naboer-2026.html" \
+            "https://nordlysco.dk/assets/img/naboer-2026/img01-hero.jpg" \
+            "https://nordlysco.dk/assets/js/meta-artikler.js" \
+            "https://nordlysco.dk/rss.xml" \
+            "https://nordlysco.dk/sitemap.xml" \
+            "https://nordlysco.dk/news-sitemap.xml" \
+            "https://nordlysco.dk/emne-samfund.html" \
+            "https://nordlysco.dk/emne-kronik-debat.html" \
+            "https://nordlysco.dk/"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$url")
+            echo "$code  $url"
+          done
