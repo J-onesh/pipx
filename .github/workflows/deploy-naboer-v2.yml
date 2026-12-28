@@ -13,13 +13,9 @@ name: Deploy nabo-kronikken til nordlysco.dk (FTPS) via pipx
 # Køres KUN manuelt med confirm=JA. Secrets: FTPUSER /
 # FTPPASS (repository secrets i pipx).
 
-# MIDLERTIDIG EKSTRA-TRIGGER (26.12.2026): workflow_dispatch kan ikke
-# kaldes på en workflow, der kun findes på en ikke-default branch (API 404),
-# så denne ene oplægning udføres via push-trigger på sessionsbranchen.
-# Push-triggeren FJERNES i umiddelbar forlængelse af første succesfulde
-# oplægning, så den faste regel "kun manuel dispatch, aldrig ved push"
-# derefter gælder igen. Indtil secrets findes i repoet, fejler step 0
-# rent uden at røre serveren.
+# Push-triggeren er FJERNET efter første succesfulde oplægning
+# (28.12.2026, run 52264943868), så den faste logbog-regel igen gælder:
+# kun manuel dispatch med confirm=JA, aldrig ved push.
 on:
   workflow_dispatch:
     inputs:
@@ -27,12 +23,6 @@ on:
         description: 'Skriv JA for at bekræfte upload til LIVE nordlysco.dk'
         required: true
         default: 'NEJ'
-  push:
-    branches:
-      - arena/5eeac7cc-pipx
-    paths:
-      - '.github/workflows/deploy-naboer-v2.yml'
-      - 'deploy-naboer-v2/**'
 
 jobs:
   revision_og_backup:
