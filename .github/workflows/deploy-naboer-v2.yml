@@ -10,8 +10,8 @@ name: Deploy nabo-kronikken til nordlysco.dk (FTPS) via pipx
 #       class="hero" forbudt. Stopper før upload ved fejl.
 #   3) DEPLOY   - kun filer i deploy-naboer-v2/ uploades. Intet slettes.
 #   4) VERIFICÉR - http-status på den nye artikel m.fl.
-# Køres KUN manuelt med confirm=JA. Secrets: NORDLYSCO_FTP_USERNAME /
-# NORDLYSCO_FTP_PASSWORD (repository secrets i pipx).
+# Køres KUN manuelt med confirm=JA. Secrets: FTPUSER /
+# FTPPASS (repository secrets i pipx).
 
 # MIDLERTIDIG EKSTRA-TRIGGER (26.12.2026): workflow_dispatch kan ikke
 # kaldes på en workflow, der kun findes på en ikke-default branch (API 404),
@@ -29,7 +29,7 @@ on:
         default: 'NEJ'
   push:
     branches:
-      - arena/c29792c0-pipx
+      - arena/5eeac7cc-pipx
     paths:
       - '.github/workflows/deploy-naboer-v2.yml'
       - 'deploy-naboer-v2/**'
@@ -46,20 +46,20 @@ jobs:
 
       - name: "0) Tjek at FTP-secrets er sat"
         env:
-          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
-          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
         run: |
           fail=0
-          if [ -z "$FTP_USER" ]; then echo "::error::Secret NORDLYSCO_FTP_USERNAME mangler i pipx"; fail=1; fi
-          if [ -z "$FTP_PASS" ]; then echo "::error::Secret NORDLYSCO_FTP_PASSWORD mangler i pipx"; fail=1; fi
+          if [ -z "$FTP_USER" ]; then echo "::error::Secret FTPUSER mangler i pipx"; fail=1; fi
+          if [ -z "$FTP_PASS" ]; then echo "::error::Secret FTPPASS mangler i pipx"; fail=1; fi
           if [ "$fail" -eq 1 ]; then exit 1; fi
           echo "Begge secrets til stede (længder: bruger=${#FTP_USER}, adgangskode=${#FTP_PASS})."
 
       - name: "1) REVISION: fuld filliste af HELE /public_html/"
         env:
           FTP_HOST: ftp.simply.com
-          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
-          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
         run: |
           set +e
           mkdir -p revision
@@ -100,8 +100,8 @@ jobs:
       - name: "2) BACKUP: hent de filer ned, som er ved at blive overskrevet"
         env:
           FTP_HOST: ftp.simply.com
-          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
-          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
         run: |
           set +e
           mkdir -p backup-foer-upload
@@ -166,8 +166,8 @@ jobs:
       - name: "3) DEPLOY: upload filer via curl/FTPS til Simply.com"
         env:
           FTP_HOST: ftp.simply.com
-          FTP_USER: ${{ secrets.NORDLYSCO_FTP_USERNAME }}
-          FTP_PASS: ${{ secrets.NORDLYSCO_FTP_PASSWORD }}
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
         run: |
           set +e
           cd deploy-naboer-v2
