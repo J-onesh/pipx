@@ -4,6 +4,8 @@
   const ticker = document.querySelector('.ticker');
   if (!ticker || !Array.isArray(window.NORDLYS_INDEX)) return;
   const dates = {
+    'articles/aandedraettet-som-genvej-2026.html': '2026-12-29',
+    'articles/jesus-som-allegori-2026.html': '2026-12-29',
     'articles/vi-er-ikke-bange-for-de-nye-naboer-2026.html': '2026-12-25',
     'articles/israel-palaestina-dokumenteret-historie-2026.html': '2026-12-24',
     'articles/hormuz-olie-ruter-2026.html': '2026-12-17',

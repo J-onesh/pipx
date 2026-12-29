@@ -1,6 +1,18 @@
 /* Search index for Nordlys & Co. articles (newest first) */
 window.NORDLYS_INDEX = [
   {
+    "title": "Åndedrættet som genvej — hvad forskningen faktisk siger",
+    "cat": "Sundhed · Analyse",
+    "url": "articles/aandedraettet-som-genvej-2026.html",
+    "tags": "åndedræt stress sundhed analyse forskning vejrtrækning vagus"
+  },
+  {
+    "title": "Jesus som allegori — to fortællinger i samme feed",
+    "cat": "Religion · Analyse",
+    "url": "articles/jesus-som-allegori-2026.html",
+    "tags": "jesus religion allegori folkekirken tro analyse manly hall"
+  },
+  {
     "title": "Vi er ikke bange for de nye naboer. Vi er bange for naboer som sådan.",
     "cat": "Samfund & Retsstat · Kronik",
     "url": "articles/vi-er-ikke-bange-for-de-nye-naboer-2026.html",
