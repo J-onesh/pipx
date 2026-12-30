@@ -1,0 +1,40 @@
+name: Deploy EU AI images to nordlysco.dk (FTPS)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Skriv JA for at uploade til LIVE nordlysco.dk'
+        required: true
+        default: 'NEJ'
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.confirm == 'JA' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upload hero and og via FTPS
+        env:
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
+        run: |
+          if [ -z "$FTP_USER" ] || [ -z "$FTP_PASS" ]; then echo "::error::FTPUSER/FTPPASS secrets missing"; exit 1; fi
+          cd deploy-eu-ai-lov-2026
+          find . -type f | sed 's|^\./||' > ../files.txt
+          cd ..
+          cat files.txt
+          fail=0
+          while IFS= read -r fil; do
+            echo "Uploader: $fil"
+            curl -sS --connect-timeout 20 --retry 3 --ftp-ssl --insecure --ftp-create-dirs \
+              -u "$FTP_USER:$FTP_PASS" -T "deploy-eu-ai-lov-2026/$fil" \
+              "ftp://ftp.simply.com:21/public_html/$fil" || fail=1
+          done < files.txt
+          exit $fail
+      - name: Verify live
+        run: |
+          for url in "https://nordlysco.dk/assets/img/eu-ai-lov-2026/hero.jpg" "https://nordlysco.dk/assets/img/eu-ai-lov-2026/og.jpg"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$url"); echo "$code $url"
+            [ "$code" = "200" ] || exit 1
+          done
