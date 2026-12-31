@@ -1,0 +1,37 @@
+name: Deploy menu fix to nordlysco.dk (FTPS)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Skriv JA for at uploade til LIVE nordlysco.dk'
+        required: true
+        default: 'NEJ'
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.confirm == 'JA' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upload menu fix via FTPS
+        env:
+          FTP_USER: ${{ secrets.FTPUSER }}
+          FTP_PASS: ${{ secrets.FTPPASS }}
+        run: |
+          if [ -z "$FTP_USER" ] || [ -z "$FTP_PASS" ]; then echo "::error::FTPUSER/FTPPASS secrets missing"; exit 1; fi
+          cd deploy-menu-fix
+          find . -type f | sed 's|^\./||' > ../files.txt
+          cd ..
+          cat files.txt
+          fail=0
+          while IFS= read -r fil; do
+            echo "Uploader: $fil"
+            curl -sS --connect-timeout 20 --retry 3 --ftp-ssl --insecure --ftp-create-dirs \
+              -u "$FTP_USER:$FTP_PASS" -T "deploy-menu-fix/$fil" \
+              "ftp://ftp.simply.com:21/public_html/$fil" || fail=1
+          done < files.txt
+          exit $fail
+      - name: Verify live
+        run: |
+          curl -s https://nordlysco.dk/ | grep -q nlFix && echo "menu fix live"
